@@ -1,74 +1,99 @@
-"""Checa notícias novas sobre o grupo via Google News RSS.
+"""Checa notícias novas sobre grupos favoritos via Google News RSS.
 
-Não precisa de chave de API nem cadastro — é um feed RSS público. Cobre
-matérias, participações em programas, prêmios etc. que não aparecem nas
-fontes "oficiais" (YouTube/Spotify).
-
-Consulta o feed em vários idiomas/regiões (não só pt-BR), já que a
-imprensa coreana/japonesa/chinesa cobre kpop bem mais rápido e
-detalhadamente que a brasileira. Notícia que não vem em pt-BR é traduzida
-automaticamente (se GEMINI_API_KEY estiver configurada — veja src/ai.py);
-sem IA, a notícia ainda é enviada, só que no idioma original.
+Melhorias desta versão:
+- busca via `requests.get(timeout=15)` + `feedparser.parse(resp.content)` (sem travar);
+- inclui locale `en-US` (além de pt-BR, ko, ja) e usa `korean_name` no locale `ko`
+  quando configurado no grupo;
+- aumenta a memória de links vistos de 50 para 300 (evita renotificação);
+- usa curadoria em LOTE (`curate_favorite_news`): 1 única chamada de IA por grupo
+  filtra ruído, deduplica no lote E contra os últimos 3 dias (`activity_log`),
+  traduz e resume o fato em pt-BR (acabou o loop de dezenas de chamadas/HTTP 429);
+- retorna `list[UpdateItem]` estruturado.
 """
 import calendar
+from concurrent.futures import ThreadPoolExecutor
 import difflib
+import html
+import re
 import time
 from urllib.parse import quote
 
 import feedparser
 
-from ai import filter_relevant_titles, merge_duplicate_news, translate_to_ptbr
+from ai import curate_favorite_news, is_enabled as ai_is_enabled
+from models import UpdateItem, stable_item_id
+from security import fetch_bounded_bytes, is_safe_http_url, safe_error_summary
 
 GOOGLE_NEWS_RSS_URL = "https://news.google.com/rss/search?q={query}&hl={hl}&gl={gl}&ceid={ceid}"
+HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; SoraKpopBot/2.0)"}
+TIMEOUT = (5, 10)
 
-# locais consultados por grupo. pt-BR primeiro (não precisa tradução); os
-# outros cobrem a imprensa "de origem" do kpop, que costuma noticiar tudo
-# primeiro e com mais detalhe.
 LOCALES = [
     {"code": "pt-BR", "hl": "pt-BR", "gl": "BR", "ceid": "BR:pt", "needs_translation": False},
+    {"code": "en-US", "hl": "en-US", "gl": "US", "ceid": "US:en", "needs_translation": True},
     {"code": "ko", "hl": "ko", "gl": "KR", "ceid": "KR:ko", "needs_translation": True},
     {"code": "ja", "hl": "ja", "gl": "JP", "ceid": "JP:ja", "needs_translation": True},
-    {"code": "zh-TW", "hl": "zh-TW", "gl": "TW", "ceid": "TW:zh-Hant", "needs_translation": True},
 ]
 
-LOCALE_LANGUAGE_NAMES = {"ko": "coreano", "ja": "japonês", "zh-TW": "chinês"}
-
-# quantas entradas manter por locale (mesmo corte de antes, só que agora
-# por idioma em vez de só pt-BR)
-ENTRIES_PER_LOCALE = 10
-
-# títulos com essa similaridade ou mais são tratados como a mesma notícia
-# republicada por outro portal (evita notificar a mesma matéria várias vezes)
+ENTRIES_PER_LOCALE = 8
 TITLE_SIMILARITY_THRESHOLD = 0.7
-
-# o Google News às vezes reindexa/republica uma matéria antiga com um link
-# novo (ex: site atualizou a página), o que faz ela parecer "nova" pro diff
-# por link. Entradas mais velhas que isso são ignoradas mesmo que o link
-# nunca tenha sido visto antes.
 MAX_NEWS_AGE_DAYS = 3
+MAX_SEEN_LINKS = 300
+
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
 
 
-def _fetch_locale(query, locale):
+def _clean_snippet(raw):
+    if not raw:
+        return ""
+    text = html.unescape(_HTML_TAG_RE.sub(" ", str(raw)))
+    return re.sub(r"\s+", " ", text).strip()[:280]
+
+
+def _query_for_locale(group, locale_code):
+    if locale_code == "ko" and group.get("korean_name"):
+        return group["korean_name"]
+    if locale_code == "ja" and group.get("japanese_name"):
+        return group["japanese_name"]
+    return group.get("google_news_query")
+
+
+def _fetch_locale(query, locale, http_cache_snapshot=None):
     url = GOOGLE_NEWS_RSS_URL.format(
         query=quote(query), hl=locale["hl"], gl=locale["gl"], ceid=locale["ceid"]
     )
-    try:
-        feed = feedparser.parse(url)
-    except Exception as exc:
-        print(f"[google_news] erro ao buscar '{query}' ({locale['code']}): {exc}")
-        return []
+    local_cache = {}
+    if isinstance(http_cache_snapshot, dict) and url in http_cache_snapshot:
+        local_cache[url] = dict(http_cache_snapshot[url])
+
+    raw_bytes = fetch_bounded_bytes(url, headers=HEADERS, timeout=TIMEOUT, http_cache=local_cache)
+    if raw_bytes is None:
+        return [], local_cache
+
+    feed = feedparser.parse(raw_bytes)
 
     raw_entries = feed.entries[:ENTRIES_PER_LOCALE] if feed.entries else []
-    return [
-        {
-            "title": e.get("title", ""),
-            "link": e.get("link"),
-            "published_parsed": e.get("published_parsed"),
-            "locale": locale["code"],
-            "needs_translation": locale["needs_translation"],
-        }
-        for e in raw_entries
-    ]
+    results = []
+    for e in raw_entries:
+        link = (e.get("link") or "").strip()
+        if not is_safe_http_url(link):
+            continue
+        source_obj = e.get("source")
+        source_name = (
+            source_obj.get("title") if isinstance(source_obj, dict) else getattr(source_obj, "title", None)
+        ) or "Google News"
+        results.append(
+            {
+                "title": (e.get("title") or "").strip(),
+                "link": link,
+                "summary": _clean_snippet(e.get("summary") or e.get("description") or ""),
+                "published_parsed": e.get("published_parsed"),
+                "locale": locale["code"],
+                "needs_translation": locale["needs_translation"],
+                "source_name": source_name,
+            }
+        )
+    return results, local_cache
 
 
 def _dedup_by_link(entries):
@@ -86,8 +111,6 @@ def _dedup_by_link(entries):
 def _is_recent(entry):
     published = entry.get("published_parsed")
     if not published:
-        # sem data no feed: não dá pra saber a idade, então não filtra
-        # (melhor arriscar notificar de novo do que perder notícia real)
         return True
     age_seconds = time.time() - calendar.timegm(published)
     return age_seconds <= MAX_NEWS_AGE_DAYS * 86400
@@ -108,69 +131,64 @@ def _dedup_by_title(entries):
     return kept
 
 
-def _merge_duplicate_entries(group_name, entries, cache=None):
-    """Funde entradas que descrevem o mesmo fato/evento (comum quando várias
-    entradas — de locales diferentes ou não — cobrem a mesma notícia). Se a
-    IA estiver desligada ou falhar, devolve as entradas originais sem
-    fundir (nunca perde notícia por causa disso)."""
-    if len(entries) < 2:
-        return entries
-
-    clusters = merge_duplicate_news(group_name, [e.get("title", "") for e in entries], cache=cache)
-    if clusters is None:
-        return entries
-
-    merged = []
-    for cluster in clusters:
-        if not cluster:
-            continue
-        representative = dict(entries[cluster[0]])
-        if len(cluster) > 1:
-            representative["merged_count"] = len(cluster)
-        merged.append((cluster[0], representative))
-
-    # preserva a ordem original (o índice mais baixo do cluster já reflete
-    # a posição do representante na lista antes da fusão)
-    merged.sort(key=lambda pair: pair[0])
-    return [entry for _, entry in merged]
-
-
-def _format_message(group_name, entry, cache=None):
-    title = entry.get("title", "Notícia nova")
-    note = ""
-
-    if entry.get("needs_translation"):
-        translated = translate_to_ptbr(title, LOCALE_LANGUAGE_NAMES.get(entry.get("locale")), cache=cache)
-        if translated:
-            title = translated
-            note = " (tradução automática)"
-        else:
-            language = LOCALE_LANGUAGE_NAMES.get(entry.get("locale"), entry.get("locale"))
-            note = f" (em {language}, tradução indisponível)"
-
-    merged_count = entry.get("merged_count")
-    if merged_count:
-        note += f" (+ {merged_count - 1} outra{'s' if merged_count > 2 else ''} fonte{'s' if merged_count > 2 else ''} sobre o mesmo fato)"
-
-    return f"*{group_name}* na mídia{note}:\n{title}\n{entry['link']}"
+def _recent_briefs_for_group(state, group_name, max_age_days=3):
+    cutoff = time.time() - max_age_days * 86400
+    target = group_name.strip().lower()
+    briefs = []
+    for entry in state.get("activity_log") or []:
+        if entry.get("ts", 0) >= cutoff and (entry.get("group") or "").strip().lower() == target:
+            brief = entry.get("brief") or entry.get("text") or ""
+            if brief:
+                briefs.append(brief[:220])
+    for pending in state.get("pending_edition") or []:
+        if (pending.get("group") or "").strip().lower() == target:
+            brief = pending.get("summary") or pending.get("title") or ""
+            if brief:
+                briefs.append(brief[:220])
+    return briefs
 
 
 def check_google_news(group, state):
-    messages = []
+    items_out = []
     query = group.get("google_news_query")
     if not query:
-        return messages
+        return items_out
 
     seen = state.setdefault("google_news", {})
     cache = state.setdefault("ai_cache", {})
+    http_cache = state.setdefault("http_cache", {})
+    cache_snapshot = dict(http_cache)
     key = group["name"]
     is_first_run = key not in seen
     previously_seen = seen.get(key, [])
     previously_seen_set = set(previously_seen)
 
-    raw_entries = []
+    locale_tasks = []
     for locale in LOCALES:
-        raw_entries.extend(_fetch_locale(query, locale))
+        locale_query = _query_for_locale(group, locale["code"])
+        if locale_query:
+            locale_tasks.append((locale_query, locale))
+
+    raw_entries = []
+    succeeded = 0
+    last_error = None
+    with ThreadPoolExecutor(max_workers=min(4, len(locale_tasks) or 1)) as pool:
+        futures = [
+            (lq, loc, pool.submit(_fetch_locale, lq, loc, cache_snapshot))
+            for lq, loc in locale_tasks
+        ]
+        for locale_query, locale, fut in futures:
+            try:
+                fetched, updated_meta = fut.result()
+                raw_entries.extend(fetched)
+                http_cache.update(updated_meta)
+                succeeded += 1
+            except Exception as exc:
+                last_error = exc
+                print(f"[google_news] erro ao buscar '{locale_query}' ({locale['code']}): {safe_error_summary(exc)}")
+
+    if succeeded == 0 and last_error is not None:
+        raise RuntimeError(safe_error_summary(last_error))
 
     entries = _dedup_by_link(raw_entries)
     entries = [e for e in entries if _is_recent(e)]
@@ -180,27 +198,64 @@ def check_google_news(group, state):
         new_entries = [e for e in entries if e.get("link") and e["link"] not in previously_seen_set]
         new_entries = _dedup_by_title(new_entries)
 
-        # filtro opcional por IA: descarta homônimo/ruído que a busca por
-        # texto deixa passar (só roda se GEMINI_API_KEY estiver configurada;
-        # se a IA falhar ou estiver desligada, mantém todas as notícias)
-        if new_entries:
-            relevant_idx = filter_relevant_titles(
-                group["name"], [e.get("title", "") for e in new_entries], cache=cache
+        now = time.time()
+        candidates = []
+        for e in new_entries:
+            pub_ts = calendar.timegm(e["published_parsed"]) if e.get("published_parsed") else now
+            candidates.append(
+                UpdateItem(
+                    id=stable_item_id("gnews", e["link"]),
+                    group=group["name"],
+                    source="google_news",
+                    kind="news",
+                    title=e.get("title") or "Notícia nova",
+                    url=e["link"],
+                    summary=e.get("summary") or e.get("title") or "",
+                    source_name=e.get("source_name") or "Google News",
+                    language=e.get("locale") or "pt-BR",
+                    published_ts=float(pub_ts),
+                    is_favorite=True,
+                    urgent=False,
+                )
             )
-            if relevant_idx is not None:
-                new_entries = [e for i, e in enumerate(new_entries) if i in relevant_idx]
 
-        # funde notícias que são o mesmo fato coberto por portais/idiomas
-        # diferentes (comum com múltiplos locales) — mantém só a mais
-        # completa/confiável de cada grupo, segundo a IA
-        if new_entries:
-            new_entries = _merge_duplicate_entries(group["name"], new_entries, cache=cache)
+        if candidates:
+            if ai_is_enabled():
+                recent_briefs = _recent_briefs_for_group(state, group["name"])
+                curated = curate_favorite_news(
+                    group["name"],
+                    candidates,
+                    recent_briefs=recent_briefs,
+                    cache=cache,
+                )
+            else:
+                curated = None
 
-        # o feed vem do mais novo pro mais antigo; inverte pra notificar em ordem cronológica
-        for entry in reversed(new_entries):
-            messages.append(_format_message(group["name"], entry, cache=cache))
+            if curated is not None:
+                dup_counts = {}
+                for c in curated:
+                    dup_of = c.get("duplicate_of")
+                    if dup_of is not None:
+                        dup_counts[dup_of] = dup_counts.get(dup_of, 0) + 1
+
+                for c in curated:
+                    if not c.get("keep"):
+                        continue
+                    idx = c["index"]
+                    item = candidates[idx]
+                    item.kind = c.get("kind") or "news"
+                    item.urgent = bool(c.get("urgent", False)) and item.kind in ("mv", "release")
+                    if c.get("pt_summary"):
+                        item.summary = c["pt_summary"]
+                    item.extra_sources_count = dup_counts.get(idx, 0)
+                    items_out.append(item)
+            else:
+                # fallback sem IA: mantém em ordem cronológica com título limpo
+                for item in reversed(candidates):
+                    item.summary = item.title
+                    items_out.append(item)
 
     merged = current_links + [l for l in previously_seen if l not in set(current_links)]
-    seen[key] = merged[:50]  # limita o tamanho do state
+    seen[key] = merged[:MAX_SEEN_LINKS]
 
-    return messages
+    return items_out

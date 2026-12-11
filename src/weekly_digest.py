@@ -1,36 +1,63 @@
-"""Manda um resumo semanal consolidado no Telegram, juntando a contagem de
-novidades por grupo/fonte acumulada desde o último resumo.
+"""Manda o Resumo Semanal da Sora no Telegram baseado nos acontecimentos REAIS
+dos últimos 7 dias (`state["activity_log"]`), com fallback limpo em HTML caso a
+IA esteja desligada.
 
-O `src/main.py` incrementa `state["weekly_counts"]` a cada notificação
-enviada em tempo real; esse script só lê essa contagem, monta um resumo e
-zera pro próximo período — pensado pra rodar 1x/semana num workflow
-separado do GitHub Actions (veja .github/workflows/weekly-digest.yml),
-não no cron de hora em hora do main.py.
+Pensado pra rodar 1x/semana no workflow .github/workflows/weekly-digest.yml.
 
 Uso:
     python src/weekly_digest.py
 """
 import os
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+from ai import compose_weekly_edition, is_enabled
 from state import load_state, save_state
-from telegram_notify import send_telegram_message
-from ai import generate_text, is_enabled
+from telegram_notify import build_message_batches, esc, html_link, send_telegram_message
 
 FRIENDLY_SOURCE_NAMES = {
     "check_youtube": "YouTube",
-    "check_itunes": "iTunes",
-    "check_google_news": "Google News",
+    "check_itunes": "Lançamentos",
+    "check_google_news": "Notícias",
     "check_melon": "Melon",
+    "radar_kpop": "Radar GG",
 }
 
 
-def build_digest(counts):
-    lines = []
+def _last_week_entries(state, days=7):
+    cutoff = time.time() - days * 86400
+    log = state.get("activity_log") or []
+    return [entry for entry in log if entry.get("ts", 0) >= cutoff]
+
+
+def build_digest_fallback(counts, week_entries=None):
+    """Fallback estruturado em HTML quando a IA não está disponível."""
+    sections = ["🗞️ <b>Sora • Resumo da Semana</b>"]
+
+    if week_entries:
+        releases = [e for e in week_entries if e.get("kind") in ("mv", "release")]
+        others = [e for e in week_entries if e.get("kind") not in ("mv", "release")]
+
+        if releases:
+            lines = []
+            for e in releases[:8]:
+                brief = esc(e.get("brief") or e.get("text") or "")
+                url = e.get("url") or ""
+                lines.append(f"• {brief}" + (f" ({html_link('abrir', url)})" if url else ""))
+            sections.append("💿 <b>Pra colocar na playlist</b>\n" + "\n".join(lines))
+
+        if others:
+            lines = []
+            for e in others[:8]:
+                brief = esc(e.get("brief") or e.get("text") or "")
+                lines.append(f"• {brief}")
+            sections.append("✨ <b>O que rolou</b>\n" + "\n".join(lines))
+
+    count_lines = []
     total = 0
-    for group_name in sorted(counts):
+    for group_name in sorted(counts or {}):
         by_source = counts[group_name]
         group_total = sum(by_source.values())
         if not group_total:
@@ -41,47 +68,31 @@ def build_digest(counts):
             for source, n in sorted(by_source.items())
             if n
         ]
-        lines.append(f"- {group_name} ({group_total}): " + ", ".join(parts))
+        count_lines.append(f"• <b>{esc(group_name)}</b> ({group_total}): " + ", ".join(parts))
 
-    if not lines:
+    if count_lines:
+        sections.append(f"📊 <b>Movimento da semana ({total})</b>\n" + "\n".join(count_lines))
+
+    if len(sections) == 1:
         return None
-    return f"Resumo da semana ({total} novidade(s) no total):\n" + "\n".join(lines)
-
-
-def _ai_commentary(counts):
-    """Comentário curto gerado por IA sobre a semana, baseado só nas
-    contagens (nunca em fatos inventados). Devolve None se a IA estiver
-    desligada ou falhar, o resumo numérico continua funcionando sozinho."""
-    if not is_enabled():
-        return None
-
-    totals = {name: sum(by_source.values()) for name, by_source in counts.items()}
-    totals = {name: n for name, n in totals.items() if n}
-    if not totals:
-        return None
-
-    lines = "\n".join(f"{name}: {n} novidade(s)" for name, n in sorted(totals.items(), key=lambda kv: -kv[1]))
-    prompt = (
-        "Você é a Sora, bot de alertas de kpop no Telegram. Com base SOMENTE "
-        "nesses números de novidades da semana por grupo (não invente "
-        "nenhum fato, música, evento ou notícia específica que não esteja "
-        "aqui), escreva um comentário curto (2 a 3 frases), animado e casual "
-        "em português do Brasil, destacando o(s) grupo(s) mais ativo(s) da "
-        f"semana.\n\n{lines}"
-    )
-    return generate_text(prompt, temperature=0.6)
+    return "\n\n".join(sections)
 
 
 def main():
     state = load_state()
     counts = state.get("weekly_counts", {})
-    digest = build_digest(counts)
+    week_entries = _last_week_entries(state)
+
+    digest = None
+    if week_entries and is_enabled():
+        digest = compose_weekly_edition(week_entries)
+
+    if not digest:
+        digest = build_digest_fallback(counts, week_entries)
 
     if digest:
-        commentary = _ai_commentary(counts)
-        if commentary:
-            digest = f"{digest}\n\n{commentary}"
-        send_telegram_message(digest, parse_mode=None)
+        for batch in build_message_batches([digest]):
+            send_telegram_message(batch, parse_mode="HTML", disable_web_page_preview=True)
     else:
         print("Nenhuma novidade na semana — resumo não enviado.")
 

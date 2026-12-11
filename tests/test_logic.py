@@ -1,1226 +1,1079 @@
-"""Teste manual (não faz parte do projeto entregue) só pra validar a lógica
-de diff das fontes com dados falsos, sem depender de rede/credenciais reais.
-"""
-import sys
-import os
-import json
-import types
-from unittest.mock import patch
+"""Suíte de testes automatizados da Sora (100% offline, sem credenciais reais).
 
+Valida:
+- modelo estruturado `UpdateItem` e persistência de `state`;
+- envio HTML seguro no Telegram (incluindo fallback automático em erro 400,
+  plantão com foto/botões e agrupamento de Shorts);
+- cliente de IA (retry em HTTP 429, curadoria em lote, filtro anti-boygroup,
+  validação de links sem quebrar com `<a href>` ou pontuação);
+- Radar Geral de Girl Groups (Soompi/NME/r/kpop, opt-out `/mute`, favoritos);
+- fontes de favoritos (YouTube com classificação MV/Short/Teaser e filtro de
+  canal de agência, iTunes com proteção contra dump de discografia antiga,
+  Google News em lote, Melon com cache por execução, cooldown e marcos);
+- pipeline principal (Edições Diárias de Almoço e Noite + Plantão imediato de
+  MV/álbum + `source_health` real);
+- comandos no Telegram (`/mute`, `/unmute`, `/muted`, `/fav`, `/edicao`,
+  conversa livre sem `/ask`, webhook);
+- resumo semanal baseado nos eventos reais da semana.
+"""
+from datetime import datetime, timedelta, timezone
+import json
+import os
+import sys
+import tempfile
+import time
+import types
+from unittest.mock import MagicMock, patch
+
+import requests
 import yaml
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from state import load_state, save_state 
+import ai  # noqa: E402
+import config  # noqa: E402
+import main as main_mod  # noqa: E402
+from models import UpdateItem, normalize_group_name  # noqa: E402
+import process_webhook_update  # noqa: E402
+import security  # noqa: E402
+from sources import google_news, itunes, kpop_radar, melon, youtube  # noqa: E402
+from state import load_state, save_state  # noqa: E402
+import telegram_commands  # noqa: E402
+import telegram_notify  # noqa: E402
+import weekly_digest  # noqa: E402
+
+BRT = timezone(timedelta(hours=-3))
 
 
 def test_state_roundtrip(tmp_path):
-    path = str(tmp_path / "seen.json")
+    path = os.path.join(tmp_path, "seen.json")
     save_state({"a": {"b": "c"}}, path=path)
-    loaded = load_state(path=path)
-    assert loaded == {"a": {"b": "c"}}
+    assert load_state(path=path) == {"a": {"b": "c"}}
     print("state roundtrip OK")
 
 
-def test_youtube_no_credentials_returns_empty():
-    from sources.youtube import check_youtube
-    os.environ.pop("YOUTUBE_API_KEY", None)
-    result = check_youtube({"name": "X", "youtube_channel_ids": ["UC123"]}, {})
-    assert result == []
-    print("youtube sem credencial: retorna [] OK")
-
-
-def test_itunes_first_run_no_notification_then_detects_new():
-    from sources import itunes
-
-    group = {"name": "Grupo Teste", "itunes_artist_ids": ["123"]}
-    state = {}
-
-    def make_response(albums):
-        class FakeResp:
-            def raise_for_status(self):
-                pass
-            def json(self):
-                return {"results": [{"wrapperType": "artist"}] + albums}
-        return FakeResp()
-
-    albums_v1 = [
-        {"wrapperType": "collection", "collectionId": 1, "collectionName": "Album 1",
-         "collectionViewUrl": "http://example.com/1", "releaseDate": "2025-01-01T00:00:00Z", "trackCount": 8},
-    ]
-    albums_v2 = albums_v1 + [
-        {"wrapperType": "collection", "collectionId": 2, "collectionName": "Single 2",
-         "collectionViewUrl": "http://example.com/2", "releaseDate": "2025-02-01T00:00:00Z", "trackCount": 2},
-    ]
-
-    with patch.object(itunes.requests, "get", return_value=make_response(albums_v1)):
-        msgs_first = itunes.check_itunes(group, state)
-    assert msgs_first == [], f"esperado nenhuma notificação no primeiro run, veio {msgs_first}"
-
-    with patch.object(itunes.requests, "get", return_value=make_response(albums_v2)):
-        msgs_second = itunes.check_itunes(group, state)
-    assert len(msgs_second) == 1 and "Single 2" in msgs_second[0], f"esperado 1 notificação sobre Single 2, veio {msgs_second}"
-    print("itunes diff logic OK:", msgs_second)
-
-
-def _fake_feed(links):
-    entries = [types.SimpleNamespace(get=(lambda d: (lambda k, default=None: d.get(k, default)))({"link": l, "title": f"Notícia {l}"})) for l in links]
-    # feedparser entries behave like dicts; simulate with plain dicts instead
-    return types.SimpleNamespace(entries=[{"link": l, "title": f"Notícia {l}"} for l in links])
-
-
-def test_google_news_first_run_no_notification_then_detects_new():
-    from sources import google_news
-
-    group = {"name": "Grupo Teste", "google_news_query": "grupo teste kpop"}
-    state = {}
-
-    with patch.object(google_news.feedparser, "parse", return_value=_fake_feed(["u1", "u2", "u3"])):
-        msgs_first = google_news.check_google_news(group, state)
-    assert msgs_first == [], f"esperado nenhuma notificação no primeiro run, veio {msgs_first}"
-
-    # segunda execução: 1 link novo (u4) além dos 3 antigos
-    with patch.object(google_news.feedparser, "parse", return_value=_fake_feed(["u4", "u1", "u2", "u3"])):
-        msgs_second = google_news.check_google_news(group, state)
-    assert len(msgs_second) == 1 and "u4" in msgs_second[0], f"esperado 1 notificação sobre u4, veio {msgs_second}"
-    print("google_news diff logic OK:", msgs_second)
-
-
-def test_google_news_ignores_old_reindexed_entry():
-    from sources import google_news
-    import time
-
-    group = {"name": "Grupo Teste", "google_news_query": "grupo teste kpop"}
-    state = {"google_news": {"Grupo Teste": ["u1"]}}
-
-    now = time.gmtime()
-    old = time.gmtime(time.time() - (google_news.MAX_NEWS_AGE_DAYS + 5) * 86400)
-
-    entries = [
-        {"link": "u_novo", "title": "Notícia de verdade recém-saída", "published_parsed": now},
-        {"link": "u_velho", "title": "Matéria antiga reindexada com link novo", "published_parsed": old},
-    ]
-    feed = types.SimpleNamespace(entries=entries)
-
-    with patch.object(google_news.feedparser, "parse", return_value=feed):
-        msgs = google_news.check_google_news(group, state)
-
-    assert len(msgs) == 1 and "u_novo" in msgs[0], f"esperada só a notícia recente, veio {msgs}"
-    assert "u_velho" not in state["google_news"]["Grupo Teste"], "notícia velha não deveria nem entrar no state"
-    print("google_news ignora reindexação de notícia velha OK:", msgs)
-
-
-def test_google_news_queries_multiple_locales_and_translates_foreign_entries():
-    from sources import google_news
-
-    group = {"name": "Grupo Teste", "google_news_query": "grupo teste kpop"}
-    state = {"google_news": {"Grupo Teste": []}}
-
-    def fake_parse(url):
-        if "hl=ko" in url:
-            return types.SimpleNamespace(entries=[{"link": "u_kr", "title": "코리안 뉴스 제목"}])
-        if "hl=ja" in url or "hl=zh-TW" in url:
-            return types.SimpleNamespace(entries=[])
-        return types.SimpleNamespace(entries=[{"link": "u_br", "title": "Notícia em português"}])
-
-    with patch.object(google_news.feedparser, "parse", side_effect=fake_parse), \
-         patch.object(google_news, "translate_to_ptbr", return_value="Título traduzido pro português"):
-        msgs = google_news.check_google_news(group, state)
-
-    assert len(msgs) == 2, f"esperada 1 notícia de cada locale (pt-BR + ko), veio {msgs}"
-    br_msg = next(m for m in msgs if "u_br" in m)
-    kr_msg = next(m for m in msgs if "u_kr" in m)
-    assert "Notícia em português" in br_msg and "tradução" not in br_msg
-    assert "Título traduzido pro português" in kr_msg and "tradução automática" in kr_msg
-    print("google_news consulta múltiplos locales e traduz notícia estrangeira OK:", msgs)
-
-
-def test_google_news_falls_back_to_original_title_when_translation_unavailable():
-    from sources import google_news
-
-    group = {"name": "Grupo Teste", "google_news_query": "grupo teste kpop"}
-    state = {"google_news": {"Grupo Teste": []}}
-
-    def fake_parse(url):
-        if "hl=ko" in url:
-            return types.SimpleNamespace(entries=[{"link": "u_kr", "title": "코리안 뉴스 제목"}])
-        return types.SimpleNamespace(entries=[])
-
-    with patch.object(google_news.feedparser, "parse", side_effect=fake_parse), \
-         patch.object(google_news, "translate_to_ptbr", return_value=None):
-        msgs = google_news.check_google_news(group, state)
-
-    assert len(msgs) == 1 and "코리안 뉴스 제목" in msgs[0] and "tradução indisponível" in msgs[0], (
-        f"esperado título original com aviso de tradução indisponível, veio {msgs}"
-    )
-    print("google_news volta pro título original quando tradução falha OK:", msgs)
-
-
-def test_google_news_dedups_same_link_returned_by_multiple_locales():
-    from sources import google_news
-
-    group = {"name": "Grupo Teste", "google_news_query": "grupo teste kpop"}
-    state = {"google_news": {"Grupo Teste": []}}
-
-    same_entry = types.SimpleNamespace(entries=[{"link": "u_dup", "title": "Mesma notícia"}])
-
-    with patch.object(google_news.feedparser, "parse", return_value=same_entry):
-        msgs = google_news.check_google_news(group, state)
-
-    assert len(msgs) == 1, f"esperada 1 notificação só (mesmo link vindo de 4 locales), veio {msgs}"
-    assert state["google_news"]["Grupo Teste"] == ["u_dup"], "state não deveria guardar o link duplicado 4x"
-    print("google_news dedup de link repetido entre locales OK:", msgs)
-
-
-def test_ai_translate_to_ptbr_uses_cache_on_second_call():
-    import ai
-
-    cache = {}
-    with patch.object(ai, "is_enabled", return_value=True), \
-         patch.object(ai, "generate_text", return_value="Título traduzido") as mock_gen:
-        first = ai.translate_to_ptbr("제목", "coreano", cache=cache)
-        second = ai.translate_to_ptbr("제목", "coreano", cache=cache)
-
-    assert first == second == "Título traduzido"
-    assert mock_gen.call_count == 1, f"esperada só 1 chamada à IA (2ª deveria vir do cache), veio {mock_gen.call_count}"
-    print("ai.translate_to_ptbr usa cache na 2ª chamada OK")
-
-
-def test_ai_translate_to_ptbr_cache_miss_on_different_text():
-    import ai
-
-    cache = {}
-    with patch.object(ai, "is_enabled", return_value=True), \
-         patch.object(ai, "generate_text", return_value="traduzido") as mock_gen:
-        ai.translate_to_ptbr("texto 1", "coreano", cache=cache)
-        ai.translate_to_ptbr("texto 2", "coreano", cache=cache)
-
-    assert mock_gen.call_count == 2, f"textos diferentes não deveriam compartilhar cache, veio {mock_gen.call_count}"
-    print("ai.translate_to_ptbr cache não confunde textos diferentes OK")
-
-
-def test_ai_filter_relevant_titles_uses_cache_on_second_call():
-    import ai
-
-    cache = {}
-    titles = ["notícia A", "notícia B"]
-    with patch.object(ai, "is_enabled", return_value=True), \
-         patch.object(ai, "generate_text", return_value="[0]") as mock_gen:
-        first = ai.filter_relevant_titles("Grupo Teste", titles, cache=cache)
-        second = ai.filter_relevant_titles("Grupo Teste", titles, cache=cache)
-
-    assert first == second == [0]
-    assert mock_gen.call_count == 1
-    print("ai.filter_relevant_titles usa cache na 2ª chamada OK")
-
-
-def test_google_news_rerun_after_failed_save_uses_cache_instead_of_recalling_ai():
-    """Simula uma execução que notifica mas falha antes de salvar o state
-    (ex: git push falhou no Actions) a próxima execução vê os MESMOS
-    links como 'novos' de novo. O cache evita rechamar a IA pra
-    tradução/filtro/fusão do mesmo lote duas vezes."""
-    from sources import google_news
-
-    group = {"name": "TWICE", "google_news_query": "TWICE kpop"}
-    state = {"google_news": {"TWICE": []}}  # já rodou antes, mas sem essas notícias no baseline
-
-    entries = [
-        {"link": "u_kr", "title": "코리안 뉴스 제목"},
-        {"link": "u_kr2", "title": "다른 코리안 뉴스"},
-    ]
-
-    def fake_parse(url):
-        if "hl=ko" in url:
-            return types.SimpleNamespace(entries=entries)
-        return types.SimpleNamespace(entries=[])
-
-    ai_generate_calls = []
-
-    def fake_translate(text, hint, cache=None):
-        key = ("translate", hint, text)
-        if cache is not None and key in cache:
-            return cache[key]
-        ai_generate_calls.append(text)
-        result = f"traduzido: {text}"
-        if cache is not None:
-            cache[key] = result
-        return result
-
-    # dict de cache compartilhado entre as duas "execuções", como se fosse o
-    # ai_cache persistido em state/seen.json e recarregado do disco
-    cache = {}
-    with patch.object(google_news.feedparser, "parse", side_effect=fake_parse), \
-         patch.object(google_news, "translate_to_ptbr", side_effect=fake_translate):
-        # 1ª execução: não salva state["google_news"] de volta (simula falha antes do git push)
-        google_news.check_google_news(group, {"google_news": {"TWICE": []}, "ai_cache": cache})
-        # 2ª execução (rerun): mesmo baseline de antes, já que a 1ª não foi salva
-        google_news.check_google_news(group, {"google_news": {"TWICE": []}, "ai_cache": cache})
-
-    assert len(ai_generate_calls) == 2, f"esperadas só 2 chamadas de tradução no total (1 por notícia, cacheadas na repetição), veio {len(ai_generate_calls)}"
-    print("google_news reaproveita cache entre execuções (rerun após falha) OK")
-
-
-def test_prune_ai_cache_removes_old_entries_and_caps_size():
-    import main as main_module
-    import time
-
-    old_ts = time.time() - (main_module.AI_CACHE_MAX_AGE_DAYS + 1) * 86400
-    recent_ts = time.time()
-    state = {
-        "ai_cache": {
-            "k_old": {"ts": old_ts, "value": "velho"},
-            "k_new": {"ts": recent_ts, "value": "novo"},
-        }
-    }
-
-    main_module._prune_ai_cache(state)
-
-    assert list(state["ai_cache"].keys()) == ["k_new"]
-    print("main._prune_ai_cache remove entradas velhas OK")
-
-
-def test_google_news_ai_merges_duplicate_coverage_of_same_event():
-    from sources import google_news
-
-    group = {"name": "TWICE", "google_news_query": "TWICE kpop"}
-    state = {"google_news": {"TWICE": []}}
-
-    entries = [
-        {"link": "u_kr", "title": "Chaeyoung deixa a JYP (fonte coreana)"},
-        {"link": "u_br", "title": "Chaeyoung, do TWICE, anuncia saída da JYP Entertainment após 14 anos - matéria completa com entrevista"},
-        {"link": "u_outro", "title": "TWICE confirma novo single pra setembro"},
-    ]
-    feed = types.SimpleNamespace(entries=entries)
-
-    # a IA escolhe u_br (índice 1) como representante por ser mais completa
-    with patch.object(google_news.feedparser, "parse", return_value=feed), \
-         patch.object(google_news, "merge_duplicate_news", return_value=[[1, 0], [2]]):
-        msgs = google_news.check_google_news(group, state)
-
-    assert len(msgs) == 2, f"esperadas 2 mensagens (1 fundida + 1 separada), veio {msgs}"
-    fundida = next(m for m in msgs if "u_br" in m)
-    separada = next(m for m in msgs if "u_outro" in m)
-    assert "u_kr" not in "".join(msgs), "link descartado pela fusão não deveria aparecer em nenhuma mensagem"
-    assert "outra fonte" in fundida, f"esperada nota de fusão na mensagem escolhida, veio {fundida}"
-    assert "outra fonte" not in separada
-    print("google_news funde notícias duplicadas via IA OK:", msgs)
-
-
-def test_google_news_merge_disabled_keeps_all_entries_separate():
-    from sources import google_news
-
-    group = {"name": "TWICE", "google_news_query": "TWICE kpop"}
-    state = {"google_news": {"TWICE": []}}
-
-    entries = [
-        {"link": "u1", "title": "TWICE lança álbum novo"},
-        {"link": "u2", "title": "TWICE se apresenta em festival de verão"},
-    ]
-    feed = types.SimpleNamespace(entries=entries)
-
-    # merge_duplicate_news real devolve None sem GEMINI_API_KEY configurada
-    with patch.object(google_news.feedparser, "parse", return_value=feed):
-        msgs = google_news.check_google_news(group, state)
-
-    assert len(msgs) == 2, f"sem IA configurada, nada deveria ser fundido, veio {msgs}"
-    print("google_news sem IA configurada não funde notícias OK")
-
-
-def test_google_news_ai_filter_removes_irrelevant_entry():
-    from sources import google_news
-
-    group = {"name": "Grupo Teste", "google_news_query": "grupo teste kpop"}
-    state = {"google_news": {"Grupo Teste": ["u1"]}}
-
-    entries = [
-        {"link": "u2", "title": "Grupo Teste kpop lança clipe novo"},
-        {"link": "u3", "title": "Homônimo Grupo Teste vence campeonato de xadrez"},
-    ]
-    feed = types.SimpleNamespace(entries=entries)
-
-    with patch.object(google_news.feedparser, "parse", return_value=feed), \
-         patch.object(google_news, "filter_relevant_titles", return_value=[0]):
-        msgs = google_news.check_google_news(group, state)
-
-    assert len(msgs) == 1 and "u2" in msgs[0], f"esperada só a notícia relevante segundo a IA, veio {msgs}"
-    print("google_news filtro de relevância por IA OK:", msgs)
-
-
-def test_google_news_ai_filter_disabled_keeps_all_entries():
-    from sources import google_news
-
-    group = {"name": "Grupo Teste", "google_news_query": "grupo teste kpop"}
-    state = {"google_news": {"Grupo Teste": ["u1"]}}
-
-    entries = [{"link": "u2", "title": "Notícia qualquer"}]
-    feed = types.SimpleNamespace(entries=entries)
-
-    # filter_relevant_titles real devolve None quando GEMINI_API_KEY não
-    # está configurada (sem IA no ambiente de teste), não deve filtrar nada
-    with patch.object(google_news.feedparser, "parse", return_value=feed):
-        msgs = google_news.check_google_news(group, state)
-
-    assert len(msgs) == 1 and "u2" in msgs[0], f"sem IA configurada, nada deveria ser filtrado, veio {msgs}"
-    print("google_news sem IA configurada mantém todas as notícias OK")
-
-
-def test_main_uses_ai_summary_when_valid():
-    import main as main_module
-
-    def ok_check(group, state):
-        return ["*Grupo Teste* postou no YouTube:\nTítulo\nhttp://x.com/1"]
-
-    group = {"name": "Grupo Teste"}
-    state = {}
-    sent = []
-
-    with patch.object(main_module, "load_config", return_value=[group]), \
-         patch.object(main_module, "load_state", return_value=state), \
-         patch.object(main_module, "save_state", lambda s: None), \
-         patch.object(main_module, "process_telegram_commands", lambda s: None), \
-         patch.object(main_module, "SOURCE_CHECKS", [ok_check]), \
-         patch.object(main_module, "summarize_updates", return_value="Boletim: Grupo Teste postou vídeo novo! http://x.com/1"), \
-         patch.object(main_module, "send_telegram_message", side_effect=lambda text, **kw: sent.append(text)):
-        main_module.main()
-
-    assert len(sent) == 1 and sent[0].startswith("Boletim:"), f"esperado o resumo da IA, veio {sent}"
-    print("main usa resumo da IA quando válido OK:", sent[0])
-
-
-def test_main_falls_back_to_raw_when_ai_returns_none():
-    import main as main_module
-
-    def ok_check(group, state):
-        return ["novidade 1", "novidade 2"]
-
-    group = {"name": "Grupo Teste"}
-    state = {}
-    sent = []
-
-    with patch.object(main_module, "load_config", return_value=[group]), \
-         patch.object(main_module, "load_state", return_value=state), \
-         patch.object(main_module, "save_state", lambda s: None), \
-         patch.object(main_module, "process_telegram_commands", lambda s: None), \
-         patch.object(main_module, "SOURCE_CHECKS", [ok_check]), \
-         patch.object(main_module, "summarize_updates", return_value=None), \
-         patch.object(main_module, "send_telegram_message", side_effect=lambda text, **kw: sent.append(text)):
-        main_module.main()
-
-    assert len(sent) == 1 and "novidade 1" in sent[0] and "novidade 2" in sent[0], f"esperado texto bruto, veio {sent}"
-    print("main volta pro texto bruto quando IA não devolve resumo válido OK")
-
-
-def test_main_reorders_updates_by_ai_rank():
-    import main as main_module
-
-    def ok_check(group, state):
-        return ["*Grupo Teste* na mídia:\nnotícia menor\nhttp://x.com/1", "*Grupo Teste* lançou um álbum novo\nhttp://x.com/2"]
-
-    group = {"name": "Grupo Teste"}
-    state = {}
-    sent = []
-
-    with patch.object(main_module, "load_config", return_value=[group]), \
-         patch.object(main_module, "load_state", return_value=state), \
-         patch.object(main_module, "save_state", lambda s: None), \
-         patch.object(main_module, "process_telegram_commands", lambda s: None), \
-         patch.object(main_module, "SOURCE_CHECKS", [ok_check]), \
-         patch.object(main_module, "rank_updates", return_value=[1, 0]), \
-         patch.object(main_module, "summarize_updates", return_value=None), \
-         patch.object(main_module, "send_telegram_message", side_effect=lambda text, **kw: sent.append(text)):
-        main_module.main()
-
-    assert len(sent) == 1
-    assert sent[0].index("álbum novo") < sent[0].index("notícia menor"), f"esperado álbum primeiro, veio {sent[0]}"
-    print("main reordena novidades pela IA OK")
-
-
-def test_main_keeps_original_order_when_rank_unavailable():
-    import main as main_module
-
-    def ok_check(group, state):
-        return ["primeira novidade", "segunda novidade"]
-
-    group = {"name": "Grupo Teste"}
-    state = {}
-    sent = []
-
-    with patch.object(main_module, "load_config", return_value=[group]), \
-         patch.object(main_module, "load_state", return_value=state), \
-         patch.object(main_module, "save_state", lambda s: None), \
-         patch.object(main_module, "process_telegram_commands", lambda s: None), \
-         patch.object(main_module, "SOURCE_CHECKS", [ok_check]), \
-         patch.object(main_module, "summarize_updates", return_value=None), \
-         patch.object(main_module, "send_telegram_message", side_effect=lambda text, **kw: sent.append(text)):
-        main_module.main()
-
-    assert len(sent) == 1
-    assert sent[0].index("primeira novidade") < sent[0].index("segunda novidade"), f"esperada ordem original, veio {sent[0]}"
-    print("main mantém ordem original quando rank indisponível OK")
-
-
-def test_ai_rank_updates_returns_valid_permutation():
-    import ai
-
-    with patch.object(ai, "is_enabled", return_value=True), \
-         patch.object(ai, "generate_text", return_value="[2, 0, 1]"):
-        order = ai.rank_updates(["a", "b", "c"])
-
-    assert order == [2, 0, 1]
-    print("ai.rank_updates devolve permutação válida OK")
-
-
-def test_ai_rank_updates_returns_none_on_incomplete_response():
-    import ai
-
-    with patch.object(ai, "is_enabled", return_value=True), \
-         patch.object(ai, "generate_text", return_value="[0, 0]"):  # índice repetido, incompleto
-        order = ai.rank_updates(["a", "b", "c"])
-
-    assert order is None, "resposta incompleta/com repetição não deveria ser confiada"
-    print("ai.rank_updates devolve None quando resposta vem incompleta OK")
-
-
-def test_weekly_digest_appends_ai_commentary_when_enabled():
-    import weekly_digest
-
-    state = {"weekly_counts": {"Grupo Teste": {"check_youtube": 2}}}
-    sent = []
-
-    with patch.object(weekly_digest, "load_state", return_value=state), \
-         patch.object(weekly_digest, "save_state", lambda s: None), \
-         patch.object(weekly_digest, "is_enabled", return_value=True), \
-         patch.object(weekly_digest, "generate_text", return_value="Grupo Teste bombou essa semana!"), \
-         patch.object(weekly_digest, "send_telegram_message", side_effect=lambda text, **kw: sent.append(text)):
-        weekly_digest.main()
-
-    assert len(sent) == 1 and "Grupo Teste bombou essa semana!" in sent[0], f"esperado comentário da IA anexado, veio {sent}"
-    print("weekly digest com comentário da IA OK:", sent[0])
-
-
-def test_telegram_recommend_command_without_ai_configured():
-    import telegram_commands
-
-    state = {}
-    update = {"update_id": 20, "message": {"chat": {"id": 999}, "text": "/recommend"}}
-
-    class FakeResp:
-        def raise_for_status(self):
-            pass
-        def json(self):
-            return {"result": [update]}
-
-    os.environ["TELEGRAM_CHAT_ID"] = "999"
-    os.environ["TELEGRAM_BOT_TOKEN"] = "fake-token"
-    sent = []
-
-    try:
-        with patch.object(telegram_commands.requests, "get", return_value=FakeResp()), \
-             patch.object(telegram_commands, "send_telegram_message", side_effect=lambda text, **kw: sent.append(text)):
-            telegram_commands.process_telegram_commands(state)
-
-        assert len(sent) == 1 and "GEMINI_API_KEY" in sent[0], f"esperado aviso de IA não configurada, veio {sent}"
-        print("telegram /recommend sem IA configurada OK:", sent[0])
-    finally:
-        os.environ.pop("TELEGRAM_CHAT_ID", None)
-        os.environ.pop("TELEGRAM_BOT_TOKEN", None)
-
-
-def test_telegram_recommend_command_with_ai_configured():
-    import telegram_commands
-
-    state = {}
-    update = {"update_id": 21, "message": {"chat": {"id": 999}, "text": "/recommend"}}
-
-    class FakeResp:
-        def raise_for_status(self):
-            pass
-        def json(self):
-            return {"result": [update]}
-
-    os.environ["TELEGRAM_CHAT_ID"] = "999"
-    os.environ["TELEGRAM_BOT_TOKEN"] = "fake-token"
-    sent = []
-
-    try:
-        with patch.object(telegram_commands, "load_config", return_value=[{"name": "IVE"}]), \
-             patch.object(telegram_commands, "is_enabled", return_value=True), \
-             patch.object(telegram_commands, "generate_text", return_value="- NewJeans: comece com Super Shy"), \
-             patch.object(telegram_commands.requests, "get", return_value=FakeResp()), \
-             patch.object(telegram_commands, "send_telegram_message", side_effect=lambda text, **kw: sent.append(text)):
-            telegram_commands.process_telegram_commands(state)
-
-        assert len(sent) == 1 and "NewJeans" in sent[0], f"esperada recomendação da IA, veio {sent}"
-        print("telegram /recommend com IA configurada OK:", sent[0])
-    finally:
-        os.environ.pop("TELEGRAM_CHAT_ID", None)
-        os.environ.pop("TELEGRAM_BOT_TOKEN", None)
-
-
-def test_telegram_addgroup_command_creates_group():
-    import telegram_commands
-
-    tmp_bot_path = os.path.join(os.path.dirname(__file__), "_tmp_groups_bot.yaml")
-    if os.path.exists(tmp_bot_path):
-        os.remove(tmp_bot_path)
-
-    state = {}
-    update = {"update_id": 42, "message": {"chat": {"id": 999}, "text": "/addgroup Grupo Teste"}}
-
-    class FakeResp:
-        def raise_for_status(self):
-            pass
-        def json(self):
-            return {"result": [update]}
-
-    os.environ["TELEGRAM_CHAT_ID"] = "999"
-    os.environ["TELEGRAM_BOT_TOKEN"] = "fake-token"
-    sent = []
-
-    try:
-        with patch.object(telegram_commands, "GROUPS_BOT_PATH", tmp_bot_path), \
-             patch.object(telegram_commands, "load_config", return_value=[]), \
-             patch.object(telegram_commands, "find_channel_id", return_value="UCabc"), \
-             patch.object(telegram_commands, "find_artist_id", return_value="123"), \
-             patch.object(telegram_commands.requests, "get", return_value=FakeResp()), \
-             patch.object(telegram_commands, "send_telegram_message", side_effect=lambda text, **kw: sent.append(text)):
-            telegram_commands.process_telegram_commands(state)
-
-        assert state["telegram"]["last_update_id"] == 42
-        assert len(sent) == 1 and "Grupo Teste" in sent[0], f"esperada 1 confirmação, veio {sent}"
-
-        with open(tmp_bot_path, "r", encoding="utf-8") as f:
-            saved = yaml.safe_load(f)
-        group = saved["groups"][0]
-        assert group["name"] == "Grupo Teste"
-        assert group["youtube_channel_ids"] == ["UCabc"]
-        assert group["itunes_artist_ids"] == ["123"]
-        print("telegram /addgroup command OK:", sent[0].splitlines()[0])
-    finally:
-        if os.path.exists(tmp_bot_path):
-            os.remove(tmp_bot_path)
-        os.environ.pop("TELEGRAM_CHAT_ID", None)
-        os.environ.pop("TELEGRAM_BOT_TOKEN", None)
-
-
-def test_telegram_removegroup_command_deletes_group():
-    import telegram_commands
-
-    tmp_bot_path = os.path.join(os.path.dirname(__file__), "_tmp_groups_bot_remove.yaml")
-    with open(tmp_bot_path, "w", encoding="utf-8") as f:
-        yaml.safe_dump({"groups": [{"name": "Grupo Teste", "youtube_channel_ids": ["UCabc"]}]}, f)
-
-    state = {}
-    update = {"update_id": 7, "message": {"chat": {"id": 999}, "text": "/removegroup Grupo Teste"}}
-
-    class FakeResp:
-        def raise_for_status(self):
-            pass
-        def json(self):
-            return {"result": [update]}
-
-    os.environ["TELEGRAM_CHAT_ID"] = "999"
-    os.environ["TELEGRAM_BOT_TOKEN"] = "fake-token"
-    sent = []
-
-    try:
-        with patch.object(telegram_commands, "GROUPS_BOT_PATH", tmp_bot_path), \
-             patch.object(telegram_commands, "load_config", return_value=[]), \
-             patch.object(telegram_commands.requests, "get", return_value=FakeResp()), \
-             patch.object(telegram_commands, "send_telegram_message", side_effect=lambda text, **kw: sent.append(text)):
-            telegram_commands.process_telegram_commands(state)
-
-        assert state["telegram"]["last_update_id"] == 7
-        assert len(sent) == 1 and "removido" in sent[0], f"esperada 1 confirmação de remoção, veio {sent}"
-
-        with open(tmp_bot_path, "r", encoding="utf-8") as f:
-            saved = yaml.safe_load(f)
-        assert saved["groups"] == []
-        print("telegram /removegroup command OK:", sent[0])
-    finally:
-        if os.path.exists(tmp_bot_path):
-            os.remove(tmp_bot_path)
-        os.environ.pop("TELEGRAM_CHAT_ID", None)
-        os.environ.pop("TELEGRAM_BOT_TOKEN", None)
-
-
-def test_telegram_listgroups_command_replies_with_groups():
-    import telegram_commands
-
-    tmp_bot_path = os.path.join(os.path.dirname(__file__), "_tmp_groups_bot_list.yaml")
-    with open(tmp_bot_path, "w", encoding="utf-8") as f:
-        yaml.safe_dump({"groups": [{"name": "Grupo Bot"}]}, f)
-
-    state = {}
-    update = {"update_id": 9, "message": {"chat": {"id": 999}, "text": "/listgroups"}}
-
-    class FakeResp:
-        def raise_for_status(self):
-            pass
-        def json(self):
-            return {"result": [update]}
-
-    merged_groups = [{"name": "Grupo Manual"}, {"name": "Grupo Bot"}]
-
-    os.environ["TELEGRAM_CHAT_ID"] = "999"
-    os.environ["TELEGRAM_BOT_TOKEN"] = "fake-token"
-    sent = []
-
-    try:
-        with patch.object(telegram_commands, "GROUPS_BOT_PATH", tmp_bot_path), \
-             patch.object(telegram_commands, "load_config", return_value=merged_groups), \
-             patch.object(telegram_commands.requests, "get", return_value=FakeResp()), \
-             patch.object(telegram_commands, "send_telegram_message", side_effect=lambda text, **kw: sent.append(text)):
-            telegram_commands.process_telegram_commands(state)
-
-        assert state["telegram"]["last_update_id"] == 9
-        assert len(sent) == 1, f"esperada 1 resposta, veio {sent}"
-        assert "Grupo Manual" in sent[0] and "manual" in sent[0]
-        assert "Grupo Bot" in sent[0] and "/addgroup" in sent[0]
-        print("telegram /listgroups command OK:", sent[0].splitlines()[0])
-    finally:
-        if os.path.exists(tmp_bot_path):
-            os.remove(tmp_bot_path)
-        os.environ.pop("TELEGRAM_CHAT_ID", None)
-        os.environ.pop("TELEGRAM_BOT_TOKEN", None)
-
-
-def test_telegram_help_command_replies_with_help_text():
-    import telegram_commands
-
-    state = {}
-    update = {"update_id": 11, "message": {"chat": {"id": 999}, "text": "/help"}}
-
-    class FakeResp:
-        def raise_for_status(self):
-            pass
-        def json(self):
-            return {"result": [update]}
-
-    os.environ["TELEGRAM_CHAT_ID"] = "999"
-    os.environ["TELEGRAM_BOT_TOKEN"] = "fake-token"
-    sent = []
-
-    try:
-        with patch.object(telegram_commands.requests, "get", return_value=FakeResp()), \
-             patch.object(telegram_commands, "send_telegram_message", side_effect=lambda text, **kw: sent.append(text)):
-            telegram_commands.process_telegram_commands(state)
-
-        assert state["telegram"]["last_update_id"] == 11
-        assert len(sent) == 1 and "/addgroup" in sent[0] and "/pausegroup" in sent[0]
-        print("telegram /help command OK")
-    finally:
-        os.environ.pop("TELEGRAM_CHAT_ID", None)
-        os.environ.pop("TELEGRAM_BOT_TOKEN", None)
-
-
-def test_process_webhook_update_dispatches_command():
-    import process_webhook_update
-
-    os.environ["TELEGRAM_CHAT_ID"] = "999"
-    os.environ["TELEGRAM_UPDATE_JSON"] = json.dumps(
-        {"update_id": 1, "message": {"chat": {"id": 999}, "text": "/help"}}
-    )
-    sent = []
-
-    try:
-        with patch.object(process_webhook_update, "send_telegram_message", side_effect=lambda t, **kw: sent.append(t)):
-            process_webhook_update.main()
-        assert len(sent) == 1 and "/addgroup" in sent[0], f"esperada 1 resposta com /addgroup, veio {sent}"
-        print("process_webhook_update /help OK")
-    finally:
-        os.environ.pop("TELEGRAM_CHAT_ID", None)
-        os.environ.pop("TELEGRAM_UPDATE_JSON", None)
-
-
-def test_process_webhook_update_ignores_other_chat():
-    import process_webhook_update
-
-    os.environ["TELEGRAM_CHAT_ID"] = "999"
-    os.environ["TELEGRAM_UPDATE_JSON"] = json.dumps(
-        {"update_id": 1, "message": {"chat": {"id": 111}, "text": "/help"}}
-    )
-    sent = []
-
-    try:
-        with patch.object(process_webhook_update, "send_telegram_message", side_effect=lambda t, **kw: sent.append(t)):
-            process_webhook_update.main()
-        assert sent == [], f"esperado nenhuma resposta pra chat diferente, veio {sent}"
-        print("process_webhook_update ignora outro chat OK")
-    finally:
-        os.environ.pop("TELEGRAM_CHAT_ID", None)
-        os.environ.pop("TELEGRAM_UPDATE_JSON", None)
-
-
-def test_telegram_pausegroup_and_resumegroup_commands():
-    import telegram_commands
-
-    tmp_bot_path = os.path.join(os.path.dirname(__file__), "_tmp_groups_bot_pause.yaml")
-    with open(tmp_bot_path, "w", encoding="utf-8") as f:
-        yaml.safe_dump({"groups": [{"name": "Grupo Teste"}]}, f)
-
-    def make_resp(update_id, text):
-        update = {"update_id": update_id, "message": {"chat": {"id": 999}, "text": text}}
-
-        class FakeResp:
-            def raise_for_status(self):
-                pass
-            def json(self):
-                return {"result": [update]}
-        return FakeResp()
-
-    os.environ["TELEGRAM_CHAT_ID"] = "999"
-    os.environ["TELEGRAM_BOT_TOKEN"] = "fake-token"
-    sent = []
-    state = {}
-
-    try:
-        with patch.object(telegram_commands, "GROUPS_BOT_PATH", tmp_bot_path), \
-             patch.object(telegram_commands, "load_config", return_value=[{"name": "Grupo Teste"}]), \
-             patch.object(telegram_commands, "send_telegram_message", side_effect=lambda text, **kw: sent.append(text)):
-
-            with patch.object(telegram_commands.requests, "get", return_value=make_resp(1, "/pausegroup Grupo Teste")):
-                telegram_commands.process_telegram_commands(state)
-            assert len(sent) == 1 and "pausado" in sent[0], f"esperado 'pausado', veio {sent}"
-
-            with open(tmp_bot_path, "r", encoding="utf-8") as f:
-                saved = yaml.safe_load(f)
-            assert saved["groups"][0]["paused"] is True
-
-            with patch.object(telegram_commands.requests, "get", return_value=make_resp(2, "/resumegroup Grupo Teste")):
-                telegram_commands.process_telegram_commands(state)
-            assert len(sent) == 2 and "reativado" in sent[1], f"esperado 'reativado', veio {sent}"
-
-            with open(tmp_bot_path, "r", encoding="utf-8") as f:
-                saved = yaml.safe_load(f)
-            assert saved["groups"][0]["paused"] is False
-
-        print("telegram /pausegroup + /resumegroup OK:", sent)
-    finally:
-        if os.path.exists(tmp_bot_path):
-            os.remove(tmp_bot_path)
-        os.environ.pop("TELEGRAM_CHAT_ID", None)
-        os.environ.pop("TELEGRAM_BOT_TOKEN", None)
-
-
-def test_google_news_dedup_similar_titles():
-    from sources import google_news
-
-    group = {"name": "Grupo Teste", "google_news_query": "grupo teste kpop"}
-    state = {"google_news": {"Grupo Teste": ["u1"]}}
-
-    entries = [
-        {"link": "u3", "title": "Grupo Teste anuncia nova turnê mundial para 2026"},
-        {"link": "u2", "title": "Grupo Teste confirma nova turnê mundial para 2026"},
-    ]
-    feed = types.SimpleNamespace(entries=entries)
-
-    with patch.object(google_news.feedparser, "parse", return_value=feed):
-        msgs = google_news.check_google_news(group, state)
-
-    assert len(msgs) == 1, f"esperada 1 notificação (títulos quase iguais deduplicados), veio {msgs}"
-    print("google_news title dedup OK:", msgs)
-
-
-def _fake_melon_html(rows):
-    parts = []
-    for song_id, rank, artist_id, title in rows:
-        parts.append(
-            f'<tr data-song-no="{song_id}">'
-            f'<td><span class="rank ">{rank}</span></td>'
-            f'<td><a title="{title} 재생">{title}</a></td>'
-            f'<td><a href="/artist/detail.htm?artistId={artist_id}" title="Artist - 페이지 이동">Artist</a></td>'
-            f"</tr>"
+def test_config_settings_and_muted_groups(tmp_path):
+    curated = os.path.join(tmp_path, "groups.yaml")
+    bot = os.path.join(tmp_path, "groups_bot.yaml")
+    with open(curated, "w", encoding="utf-8") as f:
+        yaml.safe_dump(
+            {
+                "settings": {"edition_hours": [12, 20], "include_female_soloists": True},
+                "muted_groups": ["Grupo Chato"],
+                "groups": [{"name": "IVE"}],
+            },
+            f,
         )
-    return "".join(parts)
+    with open(bot, "w", encoding="utf-8") as f:
+        yaml.safe_dump(
+            {"muted_groups": ["grupo chato", "Outro Grupo"], "groups": [{"name": "aespa"}]},
+            f,
+        )
+
+    groups = config.load_config(curated, bot)
+    assert [g["name"] for g in groups] == ["IVE", "aespa"]
+
+    muted = config.load_muted_groups(curated, bot)
+    assert len(muted) == 2
+    assert config.is_group_muted("grupo-chato", muted)
+    assert config.is_group_muted("OUTRO GRUPO", muted)
+    assert not config.is_group_muted("IVE", muted)
+
+    settings = config.load_settings(curated, bot)
+    assert settings["radar_enabled"] is True
+    assert settings["edition_hours"] == [12, 20]
+    print("config settings + muted groups OK")
 
 
-def test_melon_first_run_then_new_chart_entry():
-    from sources import melon
+def test_telegram_html_escaping_and_400_fallback():
+    # caracteres que quebravam o antigo Markdown v1 (fromis_9, [MV], <tag>)
+    escaped = telegram_notify.esc("fromis_9 [MV] <Supersonic> & *stars*")
+    assert "&lt;Supersonic&gt;" in escaped
+    assert "&amp;" in escaped
 
-    group = {"name": "Grupo Teste", "melon_artist_id": "123"}
-    state = {}
-
-    rows_v1 = [("1001", 5, "123", "Song A")]
-    rows_v2 = rows_v1 + [("1002", 10, "123", "Song B")]
-
-    class FakeResp:
-        def __init__(self, html):
-            self.text = html
-        def raise_for_status(self):
-            pass
-
-    with patch.object(melon.requests, "get", return_value=FakeResp(_fake_melon_html(rows_v1))):
-        msgs_first = melon.check_melon(group, state)
-    assert msgs_first == [], f"esperado nenhuma notificação no primeiro run, veio {msgs_first}"
-
-    with patch.object(melon.requests, "get", return_value=FakeResp(_fake_melon_html(rows_v2))):
-        msgs_second = melon.check_melon(group, state)
-    assert len(msgs_second) == 1 and "Song B" in msgs_second[0], f"esperado 1 notificação sobre Song B, veio {msgs_second}"
-    print("melon diff logic OK:", msgs_second)
-
-
-def test_main_alerts_after_repeated_source_failures():
-    import main as main_module
-
-    def failing_check(group, state):
-        raise RuntimeError("boom")
-
-    group = {"name": "Grupo Teste"}
-    state = {}
-    sent = []
-
-    with patch.object(main_module, "load_config", return_value=[group]), \
-         patch.object(main_module, "load_state", return_value=state), \
-         patch.object(main_module, "save_state", lambda s: None), \
-         patch.object(main_module, "process_telegram_commands", lambda s: None), \
-         patch.object(main_module, "SOURCE_CHECKS", [failing_check]), \
-         patch.object(main_module, "send_telegram_message", side_effect=lambda text, **kw: sent.append(text)):
-        for _ in range(main_module.FAILURE_ALERT_THRESHOLD):
-            main_module.main()
-
-    assert len(sent) == 1, f"esperado 1 alerta após {main_module.FAILURE_ALERT_THRESHOLD} falhas seguidas, veio {sent}"
-    assert "falhando" in sent[0]
-    print("main failure alert OK:", sent[0])
-
-
-def test_main_logs_activity_for_ask():
-    import main as main_module
-
-    def ok_check(group, state):
-        return ["*Grupo Teste* postou no YouTube:\nVídeo novo\nhttp://x.com/1"]
-
-    group = {"name": "Grupo Teste"}
-    state = {}
-
-    with patch.object(main_module, "load_config", return_value=[group]), \
-         patch.object(main_module, "load_state", return_value=state), \
-         patch.object(main_module, "save_state", lambda s: None), \
-         patch.object(main_module, "process_telegram_commands", lambda s: None), \
-         patch.object(main_module, "SOURCE_CHECKS", [ok_check]), \
-         patch.object(main_module, "send_telegram_message", lambda *a, **kw: None):
-        main_module.main()
-
-    log = state["activity_log"]
-    assert len(log) == 1 and log[0]["group"] == "Grupo Teste" and "Vídeo novo" in log[0]["text"]
-    assert "ts" in log[0]
-    print("main registra atividade pro /ask OK:", log)
-
-
-def test_prune_activity_log_removes_old_entries_and_caps_size():
-    import main as main_module
-    import time
-
-    old_ts = time.time() - (main_module.ACTIVITY_LOG_MAX_AGE_DAYS + 1) * 86400
-    recent_ts = time.time()
-    state = {
-        "activity_log": [
-            {"ts": old_ts, "group": "A", "text": "velho demais"},
-            {"ts": recent_ts, "group": "B", "text": "recente"},
-        ]
-    }
-
-    main_module._prune_activity_log(state)
-
-    assert len(state["activity_log"]) == 1 and state["activity_log"][0]["text"] == "recente"
-    print("main._prune_activity_log remove entradas velhas OK")
-
-
-def test_telegram_ask_command_without_ai_configured():
-    import telegram_commands
-
-    state = {}
-    update = {"update_id": 30, "message": {"chat": {"id": 999}, "text": "/ask o que rolou com a IVE?"}}
-
-    class FakeResp:
-        def raise_for_status(self):
-            pass
-        def json(self):
-            return {"result": [update]}
-
-    os.environ["TELEGRAM_CHAT_ID"] = "999"
-    os.environ["TELEGRAM_BOT_TOKEN"] = "fake-token"
-    sent = []
-
-    try:
-        with patch.object(telegram_commands.requests, "get", return_value=FakeResp()), \
-             patch.object(telegram_commands, "send_telegram_message", side_effect=lambda text, **kw: sent.append(text)):
-            telegram_commands.process_telegram_commands(state)
-
-        assert len(sent) == 1 and "GEMINI_API_KEY" in sent[0], f"esperado aviso de IA não configurada, veio {sent}"
-        print("telegram /ask sem IA configurada OK:", sent[0])
-    finally:
-        os.environ.pop("TELEGRAM_CHAT_ID", None)
-        os.environ.pop("TELEGRAM_BOT_TOKEN", None)
-
-
-def test_telegram_ask_command_with_no_history():
-    import telegram_commands
-
-    state = {}
-    update = {"update_id": 31, "message": {"chat": {"id": 999}, "text": "/ask o que rolou com a IVE?"}}
-
-    class FakeResp:
-        def raise_for_status(self):
-            pass
-        def json(self):
-            return {"result": [update]}
-
-    os.environ["TELEGRAM_CHAT_ID"] = "999"
-    os.environ["TELEGRAM_BOT_TOKEN"] = "fake-token"
-    sent = []
-
-    try:
-        with patch.object(telegram_commands, "is_enabled", return_value=True), \
-             patch.object(telegram_commands, "load_full_state", return_value={}), \
-             patch.object(telegram_commands.requests, "get", return_value=FakeResp()), \
-             patch.object(telegram_commands, "send_telegram_message", side_effect=lambda text, **kw: sent.append(text)):
-            telegram_commands.process_telegram_commands(state)
-
-        assert len(sent) == 1 and "não tenho novidades" in sent[0], f"esperado aviso de histórico vazio, veio {sent}"
-        print("telegram /ask sem histórico OK:", sent[0])
-    finally:
-        os.environ.pop("TELEGRAM_CHAT_ID", None)
-        os.environ.pop("TELEGRAM_BOT_TOKEN", None)
-
-
-def test_telegram_ask_command_answers_from_history():
-    import telegram_commands
-
-    state = {}
-    update = {"update_id": 32, "message": {"chat": {"id": 999}, "text": "/ask o que rolou com a IVE essa semana?"}}
-
-    class FakeResp:
-        def raise_for_status(self):
-            pass
-        def json(self):
-            return {"result": [update]}
-
-    fake_state = {"activity_log": [{"ts": 1755000000, "group": "IVE", "text": "*IVE* lançou um álbum novo"}]}
-
-    os.environ["TELEGRAM_CHAT_ID"] = "999"
-    os.environ["TELEGRAM_BOT_TOKEN"] = "fake-token"
-    sent = []
-
-    try:
-        with patch.object(telegram_commands, "is_enabled", return_value=True), \
-             patch.object(telegram_commands, "load_full_state", return_value=fake_state), \
-             patch.object(telegram_commands, "generate_text", return_value="A IVE lançou um álbum novo essa semana!") as mock_gen, \
-             patch.object(telegram_commands.requests, "get", return_value=FakeResp()), \
-             patch.object(telegram_commands, "send_telegram_message", side_effect=lambda text, **kw: sent.append(text)):
-            telegram_commands.process_telegram_commands(state)
-
-        assert len(sent) == 1 and "álbum novo" in sent[0]
-        prompt_used = mock_gen.call_args[0][0]
-        assert "IVE" in prompt_used and "o que rolou com a IVE essa semana?" in prompt_used
-        print("telegram /ask responde com base no histórico OK:", sent[0])
-    finally:
-        os.environ.pop("TELEGRAM_CHAT_ID", None)
-        os.environ.pop("TELEGRAM_BOT_TOKEN", None)
-
-
-def test_main_tracks_weekly_counts():
-    import main as main_module
-
-    def ok_check(group, state):
-        return ["novidade 1", "novidade 2"]
-
-    group = {"name": "Grupo Teste"}
-    state = {}
-
-    with patch.object(main_module, "load_config", return_value=[group]), \
-         patch.object(main_module, "load_state", return_value=state), \
-         patch.object(main_module, "save_state", lambda s: None), \
-         patch.object(main_module, "process_telegram_commands", lambda s: None), \
-         patch.object(main_module, "SOURCE_CHECKS", [ok_check]), \
-         patch.object(main_module, "send_telegram_message", lambda *a, **kw: None):
-        main_module.main()
-
-    assert state["weekly_counts"]["Grupo Teste"]["ok_check"] == 2
-    print("main weekly_counts tracking OK:", state["weekly_counts"])
-
-
-def test_main_skips_paused_group():
-    import main as main_module
-
+    # simula API retornando 400 na 1a tentativa (HTML) e 200 no fallback texto puro
     calls = []
 
-    def tracking_check(group, state):
-        calls.append(group["name"])
-        return []
+    def fake_post(url, json=None, timeout=None):
+        calls.append(json)
+        resp = MagicMock()
+        if len(calls) == 1:
+            resp.status_code = 400
+            resp.text = "Bad Request: can't parse entities"
+        else:
+            resp.status_code = 200
+            resp.text = '{"ok": true}'
+        return resp
 
-    groups = [{"name": "Grupo Pausado", "paused": True}, {"name": "Grupo Ativo"}]
+    with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "tok", "TELEGRAM_CHAT_ID": "123"}), \
+         patch.object(security.get_http_session(), "post", side_effect=fake_post), \
+         patch.object(telegram_notify.time, "sleep"):
+        ok = telegram_notify.send_telegram_message("<b>Oi</b> fromis_9 <quebrado")
 
-    with patch.object(main_module, "load_config", return_value=groups), \
-         patch.object(main_module, "load_state", return_value={}), \
-         patch.object(main_module, "save_state", lambda s: None), \
-         patch.object(main_module, "process_telegram_commands", lambda s: None), \
-         patch.object(main_module, "SOURCE_CHECKS", [tracking_check]), \
-         patch.object(main_module, "send_telegram_message", lambda *a, **kw: None):
-        main_module.main()
-
-    assert calls == ["Grupo Ativo"], f"esperado só o grupo ativo, veio {calls}"
-    print("main paused-group skip OK")
-
-
-def test_weekly_digest_builds_summary_and_resets():
-    import weekly_digest
-
-    state = {"weekly_counts": {"Grupo Teste": {"check_youtube": 2, "check_itunes": 1}}}
-    sent = []
-
-    with patch.object(weekly_digest, "load_state", return_value=state), \
-         patch.object(weekly_digest, "save_state", lambda s: None), \
-         patch.object(weekly_digest, "send_telegram_message", side_effect=lambda text, **kw: sent.append(text)):
-        weekly_digest.main()
-
-    assert len(sent) == 1 and "Grupo Teste" in sent[0] and "YouTube" in sent[0], f"resumo inesperado: {sent}"
-    assert state["weekly_counts"] == {}
-    print("weekly digest OK:", sent[0])
+    assert ok is True
+    assert len(calls) == 2
+    assert calls[0].get("parse_mode") == "HTML"
+    assert "parse_mode" not in calls[1]
+    assert "fromis_9" in calls[1]["text"]
+    print("telegram HTML escaping + 400 fallback OK")
 
 
-def test_weekly_digest_skips_send_when_no_counts():
-    import weekly_digest
+def test_telegram_instant_alert_formatting():
+    mv_item = UpdateItem(
+        id="youtube:abc",
+        group="IVE",
+        source="youtube",
+        kind="mv",
+        title="HEYA Official MV",
+        url="https://www.youtube.com/watch?v=abc",
+        image_url="https://i.ytimg.com/vi/abc/maxresdefault.jpg",
+        is_favorite=True,
+        urgent=True,
+    )
+    caption, photo, markup = telegram_notify.format_instant_alert(mv_item)
+    assert "MV novo" in caption and "IVE" in caption
+    assert photo == mv_item.image_url
+    assert markup["inline_keyboard"][0][0]["url"] == mv_item.url
 
-    state = {"weekly_counts": {}}
-    sent = []
-
-    with patch.object(weekly_digest, "load_state", return_value=state), \
-         patch.object(weekly_digest, "save_state", lambda s: None), \
-         patch.object(weekly_digest, "send_telegram_message", side_effect=lambda text, **kw: sent.append(text)):
-        weekly_digest.main()
-
-    assert sent == [], f"esperado nenhum envio sem novidades na semana, veio {sent}"
-    print("weekly digest sem novidades: não envia OK")
-
-
-def test_build_message_batches_groups_small_messages_into_one():
-    from telegram_notify import build_message_batches
-
-    batches = build_message_batches(["novidade 1", "novidade 2", "novidade 3"])
-    assert len(batches) == 1
-    assert "novidade 1" in batches[0] and "novidade 3" in batches[0]
-    print("build_message_batches agrupa mensagens pequenas em 1 lote OK")
-
-
-def test_build_message_batches_splits_when_over_telegram_limit():
-    from telegram_notify import build_message_batches, TELEGRAM_MESSAGE_LIMIT
-
-    big_msg = "x" * (TELEGRAM_MESSAGE_LIMIT - 10)
-    batches = build_message_batches([big_msg, big_msg])
-    assert len(batches) == 2, f"esperado 2 lotes (não cabe tudo em 1 msg), veio {len(batches)}"
-    assert all(len(b) <= TELEGRAM_MESSAGE_LIMIT for b in batches)
-    print("build_message_batches respeita o limite de 4096 caracteres OK")
-
-
-def test_build_message_batches_empty_list_returns_no_batches():
-    from telegram_notify import build_message_batches
-
-    assert build_message_batches([]) == []
-    print("build_message_batches com lista vazia retorna [] OK")
+    rel_item = UpdateItem(
+        id="itunes:99",
+        group="aespa",
+        source="itunes",
+        kind="release",
+        title="Whiplash - EP",
+        url="https://music.apple.com/album/99",
+        summary="Álbum com 6 faixas",
+        image_url="https://is1.mzstatic.com/600x600bb.jpg",
+        is_favorite=True,
+        urgent=True,
+    )
+    caption2, photo2, markup2 = telegram_notify.format_instant_alert(rel_item)
+    assert "Lançamento" in caption2 and "Whiplash" in caption2
+    assert photo2 == rel_item.image_url
+    btn_labels = [b["text"] for b in markup2["inline_keyboard"][0]]
+    assert any("Spotify" in b for b in btn_labels)
+    assert any("Apple Music" in b for b in btn_labels)
+    print("telegram instant alert formatting OK")
 
 
-def test_youtube_diff_logic_with_mock_client():
-    from sources import youtube
+def test_telegram_edition_fallback_groups_favorites_radar_and_shorts():
+    items = [
+        UpdateItem(
+            id="1", group="IVE", source="youtube", kind="video",
+            title="IVE ON #42", url="https://youtu.be/1", summary="Bastidores IVE ON #42",
+            is_favorite=True, duration_seconds=900, source_name="YouTube",
+        ),
+        UpdateItem(
+            id="2", group="IVE", source="youtube", kind="short",
+            title="#HEYA challenge 1", url="https://youtu.be/2", is_favorite=True,
+        ),
+        UpdateItem(
+            id="3", group="IVE", source="youtube", kind="short",
+            title="#HEYA challenge 2", url="https://youtu.be/3", is_favorite=True,
+        ),
+        UpdateItem(
+            id="4", group="ILLIT", source="kpop_rss", kind="comeback",
+            title="ILLIT comeback", url="https://soompi.com/illit",
+            summary="Anunciou novo mini-álbum pra janeiro", is_favorite=False, source_name="Soompi",
+        ),
+    ]
+    html_out = telegram_notify.format_edition_fallback(items, period="almoco", date_label="11/12")
+    assert "Edição do Almoço" in html_out
+    assert "Seus grupos" in html_out
+    assert "Giro pelos Girl Groups" in html_out
+    assert "2 Shorts novos" in html_out
+    assert '<a href="https://soompi.com/illit">Soompi</a>' in html_out
+    print("telegram edition fallback (favorites + radar + Shorts) OK")
 
-    group = {"name": "Grupo Teste", "youtube_channel_ids": ["UC1"]}
+
+def test_build_message_batches():
+    assert telegram_notify.build_message_batches([]) == []
+    small = telegram_notify.build_message_batches(["msg1", "msg2"])
+    assert small == ["msg1\n\nmsg2"]
+    big1 = "a" * 3000
+    big2 = "b" * 3000
+    batches = telegram_notify.build_message_batches([big1, big2])
+    assert len(batches) == 2
+    assert all(len(b) <= telegram_notify.TELEGRAM_MESSAGE_LIMIT for b in batches)
+    print("build_message_batches OK")
+
+
+def test_ai_retry_on_429_and_no_retry_on_400():
+    attempts = []
+    seen_headers = []
+
+    def fake_post_429(url, headers=None, params=None, json=None, timeout=None):
+        attempts.append(1)
+        seen_headers.append((headers, params))
+        resp = MagicMock()
+        if len(attempts) == 1:
+            resp.status_code = 429
+            resp.headers = {"Retry-After": "1"}
+            err = requests.exceptions.HTTPError("429 Too Many Requests", response=resp)
+            resp.raise_for_status.side_effect = err
+        else:
+            resp.status_code = 200
+            resp.raise_for_status.return_value = None
+            resp.json.return_value = {"candidates": [{"content": {"parts": [{"text": "ok!"}]}}]}
+        return resp
+
+    ai.reset_circuit_breaker()
+    with patch.dict(os.environ, {"GEMINI_API_KEY": "fake-secret-key"}), \
+         patch.object(security.get_http_session(), "post", side_effect=fake_post_429), \
+         patch.object(ai.time, "sleep"):
+        res = ai.generate_text("oi")
+    assert res == "ok!" and len(attempts) == 2
+    # garante que a chave vai no header x-goog-api-key e NUNCA na query string
+    assert seen_headers[0][0] == {"x-goog-api-key": "fake-secret-key"}
+    assert seen_headers[0][1] is None
+
+    attempts.clear()
+
+    def fake_post_400(url, headers=None, params=None, json=None, timeout=None):
+        attempts.append(1)
+        resp = MagicMock()
+        resp.status_code = 400
+        resp.headers = {}
+        resp.raise_for_status.side_effect = requests.exceptions.HTTPError("400 Bad Request", response=resp)
+        return resp
+
+    ai.reset_circuit_breaker()
+    with patch.dict(os.environ, {"GEMINI_API_KEY": "fake-secret-key"}), \
+         patch.object(security.get_http_session(), "post", side_effect=fake_post_400), \
+         patch.object(ai.time, "sleep"):
+        res2 = ai.generate_text("oi")
+    assert res2 is None and len(attempts) == 1
+    ai.reset_circuit_breaker()
+    print("ai retry on 429 + header auth + fail-fast on 400 OK")
+
+
+def test_ai_compose_daily_edition_validates_urls_cleanly():
+    items = [
+        UpdateItem(
+            id="1", group="IVE", source="kpop_rss", kind="comeback",
+            title="IVE anuncia mini-álbum", url="https://soompi.com/article/123",
+            summary="Mini-álbum sai dia 29/12", source_name="Soompi", is_favorite=True,
+        )
+    ]
+    # Note o link dentro de <a href="..."> com pontuação em volta — o bug antigo descartava isso!
+    fake_html = (
+        '🌙 <b>Sora • Edição da Noite</b> (11/12)\n\n'
+        '💖 <b>Seus grupos</b>\n'
+        '• <b>IVE</b> anunciou mini-álbum pro dia 29/12 (<a href="https://soompi.com/article/123">Soompi</a>).'
+    )
+    with patch.dict(os.environ, {"GEMINI_API_KEY": "fake"}), \
+         patch.object(ai, "generate_text", return_value=fake_html):
+        out = ai.compose_daily_edition(items, period="noite", date_label="11/12")
+    assert out is not None and "https://soompi.com/article/123" in out
+
+    # se a IA realmente perder o link, deve retornar None pra cair no fallback
+    with patch.dict(os.environ, {"GEMINI_API_KEY": "fake"}), \
+         patch.object(ai, "generate_text", return_value="🌙 Resumo sem o link"):
+        out_missing = ai.compose_daily_edition(items, period="noite", date_label="11/12")
+    assert out_missing is None
+    print("ai.compose_daily_edition URL validation OK")
+
+
+def test_kpop_radar_filters_boygroups_muted_and_promotes_favorites():
+    now_struct = time.gmtime()
+    rss_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel><title>Soompi</title>
+      <item>
+        <title>Stray Kids Announces World Tour</title>
+        <link>https://soompi.com/skz</link>
+        <description>Boy group tour dates announced.</description>
+        <pubDate>{time.strftime('%a, %d %b %Y %H:%M:%S GMT', now_struct)}</pubDate>
+      </item>
+      <item>
+        <title>IVE Drops Surprise Music Video For HEYA</title>
+        <link>https://soompi.com/ive-heya</link>
+        <description>IVE released their new MV today.</description>
+        <pubDate>{time.strftime('%a, %d %b %Y %H:%M:%S GMT', now_struct)}</pubDate>
+      </item>
+      <item>
+        <title>New Girl Group KiiiKiii Announces Debut Date</title>
+        <link>https://soompi.com/kiiikiii</link>
+        <description>Starship new girl group debuts next month.</description>
+        <pubDate>{time.strftime('%a, %d %b %Y %H:%M:%S GMT', now_struct)}</pubDate>
+      </item>
+      <item>
+        <title>MutedGG Releases Teaser</title>
+        <link>https://soompi.com/mutedgg</link>
+        <description>Teaser out now.</description>
+        <pubDate>{time.strftime('%a, %d %b %Y %H:%M:%S GMT', now_struct)}</pubDate>
+      </item>
+    </channel></rss>""".encode("utf-8")
+
+    fake_resp = MagicMock()
+    fake_resp.content = rss_xml
+    fake_resp.headers = {}
+    fake_resp.url = "https://soompi.com/feed"
+    fake_resp.iter_content.return_value = [rss_xml]
+    fake_resp.raise_for_status.return_value = None
+
+    feeds = [{"name": "Soompi", "source": "kpop_rss", "url": "https://soompi.com/feed", "max_entries": 10}]
     state = {}
 
-    def make_client(video_ids):
-        client = types.SimpleNamespace()
+    # 1ª execução: baseline silenciosa
+    with patch.object(security.get_http_session(), "get", return_value=fake_resp):
+        first = kpop_radar.check_kpop_radar(state, favorite_groups=[{"name": "IVE"}], muted_groups=["MutedGG"], feeds=feeds)
+    assert first == []
+    assert len(state["radar_seen"]) == 4
 
-        class Channels:
-            def list(self, part, id):
-                class Req:
-                    def execute(self_inner):
-                        return {"items": [{"contentDetails": {"relatedPlaylists": {"uploads": "PL1"}}}]}
-                return Req()
+    # 2ª execução com itens novos (limpa radar_seen pra simular novidades pós-baseline)
+    state["radar_seen"] = {"old:1": time.time()}
+    curated_response = [
+        {"index": 0, "keep": False, "group": "Stray Kids", "kind": "news", "urgent": False, "pt_summary": "", "duplicate_of": None},
+        {"index": 1, "keep": True, "group": "IVE", "kind": "mv", "urgent": True, "pt_summary": "Lançou o MV oficial de HEYA!", "duplicate_of": None},
+        {"index": 2, "keep": True, "group": "KiiiKiii", "kind": "debut", "urgent": False, "pt_summary": "Novo girl group da Starship anunciou data de debut.", "duplicate_of": None},
+        # mesmo que a IA marcasse keep=True pro silenciado, defesa em profundidade em Python bloqueia!
+        {"index": 3, "keep": True, "group": "MutedGG", "kind": "teaser", "urgent": False, "pt_summary": "Soltou teaser.", "duplicate_of": None},
+    ]
 
-        class PlaylistItems:
-            def list(self, part, playlistId, maxResults):
-                class Req:
-                    def execute(self_inner):
-                        # API retorna do mais novo pro mais antigo
-                        items = [
-                            {"snippet": {"title": f"Video {vid}", "resourceId": {"videoId": vid}}}
-                            for vid in reversed(video_ids)
-                        ]
-                        return {"items": items}
-                return Req()
+    with patch.dict(os.environ, {"GEMINI_API_KEY": "fake"}), \
+         patch.object(security.get_http_session(), "get", return_value=fake_resp), \
+         patch.object(kpop_radar, "curate_radar_items", return_value=curated_response):
+        items = kpop_radar.check_kpop_radar(
+            state,
+            favorite_groups=[{"name": "IVE"}],
+            muted_groups=["MutedGG"],
+            feeds=feeds,
+        )
 
-        client.channels = lambda: Channels()
-        client.playlistItems = lambda: PlaylistItems()
-        return client
+    assert len(items) == 2
+    by_group = {it.group: it for it in items}
+    assert "Stray Kids" not in by_group
+    assert "MutedGG" not in by_group
+    assert by_group["IVE"].is_favorite is True and by_group["IVE"].urgent is True
+    assert by_group["KiiiKiii"].is_favorite is False and by_group["KiiiKiii"].kind == "debut"
 
-    os.environ["YOUTUBE_API_KEY"] = "fake-key-for-test"
-    youtube._youtube_client = make_client(["v1", "v2", "v3"])
-    msgs_first = youtube.check_youtube(group, state)
-    assert msgs_first == [], f"esperado nenhuma notificação no primeiro run, veio {msgs_first}"
+    # Sem IA: fallback conservador nunca deixa passar boy group aleatório
+    state["radar_seen"] = {"old:1": time.time()}
+    with patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("GEMINI_API_KEY", None)
+        with patch.object(security.get_http_session(), "get", return_value=fake_resp):
+            fallback_items = kpop_radar.check_kpop_radar(
+                state,
+                favorite_groups=[{"name": "IVE"}],
+                muted_groups=["MutedGG"],
+                feeds=feeds,
+            )
+    titles = [it.title for it in fallback_items]
+    assert not any("Stray Kids" in t for t in titles)
+    assert any("IVE" in t for t in titles)
+    print("kpop_radar (anti-boygroup + /mute + favorites + fallback) OK")
 
-    youtube._youtube_client = make_client(["v1", "v2", "v3", "v4"])
-    msgs_second = youtube.check_youtube(group, state)
-    assert len(msgs_second) == 1 and "v4" in msgs_second[0], f"esperado 1 notificação sobre v4, veio {msgs_second}"
-    print("youtube diff logic OK:", msgs_second)
 
-    youtube._youtube_client = None
-    os.environ.pop("YOUTUBE_API_KEY", None)
+def test_youtube_classifies_videos_and_filters_agency_channel():
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def make_pl_item(vid, title, channel_title="STARSHIP"):
+        return {
+            "snippet": {
+                "title": title,
+                "channelTitle": channel_title,
+                "publishedAt": now_iso,
+                "resourceId": {"videoId": vid},
+                "thumbnails": {"high": {"url": f"https://img/{vid}.jpg"}},
+            }
+        }
+
+    class FakeYT:
+        def __init__(self, playlist_items, video_details):
+            self._pl = playlist_items
+            self._det = video_details
+            self.channels_calls = 0
+
+        def channels(self):
+            outer = self
+            class C:
+                def list(self, **kw):
+                    outer.channels_calls += 1
+                    m = MagicMock()
+                    m.execute.return_value = {"items": [{"contentDetails": {"relatedPlaylists": {"uploads": "UU_STARSHIP"}}}]}
+                    return m
+            return C()
+
+        def playlistItems(self):
+            outer = self
+            class P:
+                def list(self, **kw):
+                    m = MagicMock()
+                    m.execute.return_value = {"items": outer._pl}
+                    return m
+            return P()
+
+        def videos(self):
+            outer = self
+            class V:
+                def list(self, **kw):
+                    m = MagicMock()
+                    m.execute.return_value = {"items": outer._det}
+                    return m
+            return V()
+
+    group = {"name": "IVE", "aliases": ["아이브"], "youtube_channel_ids": ["UC_STARSHIP"]}
+    state = {}
+
+    # 1º run: baseline
+    yt1 = FakeYT([make_pl_item("v1", "IVE Old Video")], [])
+    with patch.object(youtube, "_get_client", return_value=yt1):
+        assert youtube.check_youtube(group, state) == []
+    assert state["youtube_playlists"]["UC_STARSHIP"] == "UU_STARSHIP"
+
+    # 2º run: inclui vídeo de outro grupo da agência (deve filtrar!), MV oficial, Short e Teaser
+    pl2 = [
+        make_pl_item("v5", "MONSTA X Official MV"),  # outro grupo no canal da agência -> ignorar!
+        make_pl_item("v4", "IVE 'HEYA' Official MV"),
+        make_pl_item("v3", "IVE #HEYA challenge"),
+        make_pl_item("v2", "IVE 'HEYA' MV Teaser"),
+        make_pl_item("v1", "IVE Old Video"),
+    ]
+    det2 = [
+        {"id": "v5", "contentDetails": {"duration": "PT3M10S"}, "snippet": {"channelTitle": "STARSHIP"}},
+        {"id": "v4", "contentDetails": {"duration": "PT3M25S"}, "snippet": {"channelTitle": "STARSHIP", "thumbnails": {"maxres": {"url": "https://img/v4_hd.jpg"}}}},
+        {"id": "v3", "contentDetails": {"duration": "PT35S"}, "snippet": {"channelTitle": "STARSHIP"}},
+        {"id": "v2", "contentDetails": {"duration": "PT25S"}, "snippet": {"channelTitle": "STARSHIP"}},
+    ]
+    # Note: v2 tem "Teaser" mas duração 25s -> short vs teaser; vamos dar 70s pro teaser pra testar os 3 tipos claramente
+    det2[3]["contentDetails"]["duration"] = "PT1M10S"
+
+    yt2 = FakeYT(pl2, det2)
+    with patch.object(youtube, "_get_client", return_value=yt2):
+        items = youtube.check_youtube(group, state)
+
+    # channels().list NÃO foi chamado na 2ª execução graças ao cache de playlist!
+    assert yt2.channels_calls == 0
+    assert len(items) == 3
+    by_id = {it.id: it for it in items}
+    assert "youtube:v5" not in by_id  # boy group da mesma agência filtrado!
+    assert by_id["youtube:v4"].kind == "mv" and by_id["youtube:v4"].urgent is True
+    assert by_id["youtube:v4"].image_url == "https://img/v4_hd.jpg"
+    assert by_id["youtube:v3"].kind == "short" and by_id["youtube:v3"].urgent is False
+    assert by_id["youtube:v2"].kind == "teaser" and by_id["youtube:v2"].urgent is False
+    print("youtube MV/Short/Teaser + agency filter + playlist cache OK")
+
+
+def test_itunes_artwork_links_and_old_discography_protection():
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    group = {"name": "IVE", "itunes_artist_ids": ["1597"]}
+    state = {"itunes": {"1597": "deleted_id_999"}}  # simula último álbum removido pela gravadora
+
+    albums = [
+        {
+            "wrapperType": "collection",
+            "collectionId": 1,
+            "collectionName": "Old Album 2021",
+            "collectionViewUrl": "https://music.apple.com/1",
+            "releaseDate": "2021-12-01T00:00:00Z",
+            "trackCount": 6,
+        },
+        {
+            "wrapperType": "collection",
+            "collectionId": 2,
+            "collectionName": "Brand New EP",
+            "collectionViewUrl": "https://music.apple.com/2",
+            "artworkUrl100": "https://is1.mzstatic.com/100x100bb.jpg",
+            "releaseDate": now_iso,
+            "trackCount": 5,
+        },
+    ]
+    fake_resp = MagicMock()
+    fake_resp.raise_for_status.return_value = None
+    fake_resp.json.return_value = {"results": [{"wrapperType": "artist"}] + albums}
+
+    with patch.object(security.get_http_session(), "get", return_value=fake_resp):
+        items = itunes.check_itunes(group, state)
+
+    assert len(items) == 1
+    assert items[0].title == "Brand New EP"
+    assert items[0].urgent is True
+    assert items[0].image_url == "https://is1.mzstatic.com/600x600bb.jpg"
+    assert "spotify" in items[0].extra_links and "youtube_music" in items[0].extra_links
+    print("itunes artwork + Spotify links + old-discography protection OK")
+
+
+def test_google_news_batched_curation_and_seen_window():
+    now_struct = time.gmtime()
+    rss_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel><title>Google News</title>
+      <item>
+        <title>IVE announces concert in Seoul - Portal A</title>
+        <link>https://news.google.com/a1</link>
+        <description>IVE will perform two nights in Seoul.</description>
+        <pubDate>{time.strftime('%a, %d %b %Y %H:%M:%S GMT', now_struct)}</pubDate>
+      </item>
+      <item>
+        <title>IVE confirma show em Seul - Portal B</title>
+        <link>https://news.google.com/b2</link>
+        <description>Turnê passa por Seul.</description>
+        <pubDate>{time.strftime('%a, %d %b %Y %H:%M:%S GMT', now_struct)}</pubDate>
+      </item>
+    </channel></rss>""".encode("utf-8")
+
+    fake_resp = MagicMock()
+    fake_resp.content = rss_xml
+    fake_resp.headers = {}
+    fake_resp.url = "https://news.google.com/rss/search?q=IVE"
+    fake_resp.iter_content.return_value = [rss_xml]
+    fake_resp.raise_for_status.return_value = None
+
+    group = {"name": "IVE", "google_news_query": "IVE kpop"}
+    state = {"google_news": {"IVE": ["https://news.google.com/old"]}}
+
+    curated = [
+        {"index": 0, "keep": True, "kind": "news", "urgent": False, "pt_summary": "Confirmou dois shows em Seul.", "duplicate_of": None},
+        {"index": 1, "keep": False, "kind": "news", "urgent": False, "pt_summary": "", "duplicate_of": 0},
+    ]
+
+    with patch.dict(os.environ, {"GEMINI_API_KEY": "fake"}), \
+         patch.object(security.get_http_session(), "get", return_value=fake_resp), \
+         patch.object(google_news, "curate_favorite_news", return_value=curated) as mock_curate:
+        items = google_news.check_google_news(group, state)
+
+    # apenas 1 chamada de IA em lote pro grupo inteiro!
+    assert mock_curate.call_count == 1
+    assert len(items) == 1
+    assert items[0].summary == "Confirmou dois shows em Seul."
+    assert items[0].extra_sources_count == 1
+    print("google_news batched curation + duplicate count OK")
+
+
+def test_melon_cache_empty_guard_cooldown_and_milestones():
+    melon.clear_chart_cache()
+
+    def make_html(rows):
+        parts = []
+        for sid, rank, aid, title in rows:
+            parts.append(
+                f'<tr data-song-no="{sid}"><span class="rank ">{rank}</span>'
+                f'<a href="/artist/detail.htm?artistId={aid}">A</a>'
+                f'<a title="{title} 재생">{title}</a></tr>'
+            )
+        return "".join(parts)
+
+    # 1) HTML vazio / layout quebrado deve lançar RuntimeError (pro source_health detectar!)
+    bad_resp = MagicMock()
+    bad_resp.text = "<html>layout mudou</html>"
+    bad_resp.raise_for_status.return_value = None
+    with patch.object(security.get_http_session(), "get", return_value=bad_resp):
+        try:
+            melon.check_melon({"name": "IVE", "melon_artist_id": "100"}, {})
+            assert False, "deveria lançar RuntimeError"
+        except RuntimeError:
+            pass
+
+    # 2) Cache por execução: 2 grupos fazem apenas 1 request HTTP!
+    melon.clear_chart_cache()
+    html_v1 = make_html([("1001", 50, "100", "HEYA"), ("2002", 20, "200", "Supernova")])
+    resp1 = MagicMock()
+    resp1.text = html_v1
+    resp1.raise_for_status.return_value = None
+    state = {}
+
+    with patch.object(security.get_http_session(), "get", return_value=resp1) as mock_get:
+        assert melon.check_melon({"name": "IVE", "melon_artist_id": "100"}, state) == []
+        assert melon.check_melon({"name": "aespa", "melon_artist_id": "200"}, state) == []
+        assert mock_get.call_count == 1
+
+    # 3) Oscilação #100 -> sai -> volta em #99 no mesmo dia: cooldown impede spam!
+    melon.clear_chart_cache()
+    resp_empty_artist = MagicMock()
+    resp_empty_artist.text = make_html([("2002", 20, "200", "Supernova")])
+    resp_empty_artist.raise_for_status.return_value = None
+    with patch.object(security.get_http_session(), "get", return_value=resp_empty_artist):
+        assert melon.check_melon({"name": "IVE", "melon_artist_id": "100"}, state) == []
+
+    melon.clear_chart_cache()
+    resp_reenter = MagicMock()
+    resp_reenter.text = make_html([("1001", 99, "100", "HEYA")])
+    resp_reenter.raise_for_status.return_value = None
+    with patch.object(security.get_http_session(), "get", return_value=resp_reenter):
+        assert melon.check_melon({"name": "IVE", "melon_artist_id": "100"}, state) == []
+
+    # 4) Marco: 1001 sobe pro Top 10 (#7) -> notifica!
+    melon.clear_chart_cache()
+    resp_top10 = MagicMock()
+    resp_top10.text = make_html([("1001", 7, "100", "HEYA")])
+    resp_top10.raise_for_status.return_value = None
+    with patch.object(security.get_http_session(), "get", return_value=resp_top10):
+        milestone_items = melon.check_melon({"name": "IVE", "melon_artist_id": "100"}, state)
+    assert len(milestone_items) == 1 and "Top 10" in milestone_items[0].summary
+    print("melon cache + empty HTML guard + cooldown + Top 10 milestone OK")
+
+
+def test_main_daily_edition_slots_and_instant_alerts(tmp_path):
+    state_file = os.path.join(tmp_path, "seen.json")
+    sent_texts = []
+    sent_photos = []
+
+    mv_item = UpdateItem(
+        id="radar:mv1", group="IVE", source="kpop_rss", kind="mv",
+        title="HEYA MV", url="https://youtu.be/heya", image_url="https://i.ytimg.com/vi/heya/hqdefault.jpg",
+        urgent=True, is_favorite=False,
+    )
+    news_item = UpdateItem(
+        id="radar:news1", group="ILLIT", source="kpop_rss", kind="comeback",
+        title="ILLIT anuncia comeback", url="https://soompi.com/illit",
+        summary="Novo mini-álbum sai em janeiro", urgent=False, is_favorite=False,
+    )
+
+    # 10:00 BRT -> envia MV na hora (plantão) e guarda notícia na fila da Edição do Almoço!
+    dt_10h = datetime(2026, 12, 11, 10, 0, tzinfo=BRT)
+    with patch.object(main_mod, "load_state", side_effect=lambda: load_state(state_file)), \
+         patch.object(main_mod, "save_state", side_effect=lambda s: save_state(s, state_file)), \
+         patch.object(main_mod, "process_telegram_commands"), \
+         patch.object(main_mod, "load_all_config", return_value=([], [], dict(config.DEFAULT_SETTINGS))), \
+         patch.object(main_mod, "check_kpop_radar", return_value=[mv_item, news_item]), \
+         patch.object(main_mod, "send_telegram_photo", side_effect=lambda u, c, **kw: sent_photos.append((u, c)) or True), \
+         patch.object(main_mod, "send_telegram_message", side_effect=lambda t, **kw: sent_texts.append(t) or True):
+        main_mod.main(now_dt=dt_10h)
+
+    assert len(sent_photos) == 1 and "MV novo" in sent_photos[0][1]
+    assert len(sent_texts) == 0  # notícia aguardando 12h!
+    st = load_state(state_file)
+    assert len(st["pending_edition"]) == 1
+
+    # 12:15 BRT -> hora da Edição do Almoço! Envia e esvazia a fila.
+    dt_12h = datetime(2026, 12, 11, 12, 15, tzinfo=BRT)
+    with patch.object(main_mod, "load_state", side_effect=lambda: load_state(state_file)), \
+         patch.object(main_mod, "save_state", side_effect=lambda s: save_state(s, state_file)), \
+         patch.object(main_mod, "process_telegram_commands"), \
+         patch.object(main_mod, "load_all_config", return_value=([], [], dict(config.DEFAULT_SETTINGS))), \
+         patch.object(main_mod, "check_kpop_radar", return_value=[]), \
+         patch.object(main_mod, "compose_daily_edition", return_value=None), \
+         patch.object(main_mod, "send_telegram_message", side_effect=lambda t, **kw: sent_texts.append(t) or True):
+        main_mod.main(now_dt=dt_12h)
+
+    assert len(sent_texts) == 1 and "Edição do Almoço" in sent_texts[0]
+    assert "ILLIT" in sent_texts[0]
+    st2 = load_state(state_file)
+    assert st2["pending_edition"] == []
+    assert st2["last_edition_slot"] == "2026-12-11:almoco"
+
+    # 13:00 BRT com notícia nova -> NÃO reenvia edição do almoço, guarda pra noite (20h)!
+    news_night = UpdateItem(
+        id="radar:news2", group="aespa", source="kpop_rss", kind="news",
+        title="aespa anuncia show", url="https://soompi.com/aespa",
+        summary="Show confirmado no Brasil", urgent=False,
+    )
+    dt_13h = datetime(2026, 12, 11, 13, 0, tzinfo=BRT)
+    with patch.object(main_mod, "load_state", side_effect=lambda: load_state(state_file)), \
+         patch.object(main_mod, "save_state", side_effect=lambda s: save_state(s, state_file)), \
+         patch.object(main_mod, "process_telegram_commands"), \
+         patch.object(main_mod, "load_all_config", return_value=([], [], dict(config.DEFAULT_SETTINGS))), \
+         patch.object(main_mod, "check_kpop_radar", return_value=[news_night]), \
+         patch.object(main_mod, "send_telegram_message", side_effect=lambda t, **kw: sent_texts.append(t) or True):
+        main_mod.main(now_dt=dt_13h)
+
+    assert len(sent_texts) == 1  # ainda só a edição do almoço
+
+    # 20:05 BRT -> hora da Edição da Noite!
+    dt_20h = datetime(2026, 12, 11, 20, 5, tzinfo=BRT)
+    with patch.object(main_mod, "load_state", side_effect=lambda: load_state(state_file)), \
+         patch.object(main_mod, "save_state", side_effect=lambda s: save_state(s, state_file)), \
+         patch.object(main_mod, "process_telegram_commands"), \
+         patch.object(main_mod, "load_all_config", return_value=([], [], dict(config.DEFAULT_SETTINGS))), \
+         patch.object(main_mod, "check_kpop_radar", return_value=[]), \
+         patch.object(main_mod, "compose_daily_edition", return_value=None), \
+         patch.object(main_mod, "send_telegram_message", side_effect=lambda t, **kw: sent_texts.append(t) or True):
+        main_mod.main(now_dt=dt_20h)
+
+    assert len(sent_texts) == 2 and "Edição da Noite" in sent_texts[1]
+    assert "aespa" in sent_texts[1]
+    print("main Daily Edition (12h/20h BRT) + Instant MV alert OK")
+
+
+def test_main_source_health_alerts_after_3_failures(tmp_path):
+    state_file = os.path.join(tmp_path, "seen.json")
+    sent_alerts = []
+
+    def always_fails(*args, **kwargs):
+        raise RuntimeError("boom radar")
+
+    for i in range(3):
+        with patch.object(main_mod, "load_state", side_effect=lambda: load_state(state_file)), \
+             patch.object(main_mod, "save_state", side_effect=lambda s: save_state(s, state_file)), \
+             patch.object(main_mod, "process_telegram_commands"), \
+             patch.object(main_mod, "load_all_config", return_value=([], [], dict(config.DEFAULT_SETTINGS))), \
+             patch.object(main_mod, "check_kpop_radar", side_effect=always_fails), \
+             patch.object(main_mod, "send_telegram_message", side_effect=lambda t, **kw: sent_alerts.append(t) or True):
+            main_mod.main(now_dt=datetime(2026, 12, 11, 10, 0, tzinfo=BRT))
+
+    assert len(sent_alerts) == 1 and "Radar de Girl Groups" in sent_alerts[0]
+    print("main source_health alert after 3 failures OK")
+
+
+def test_telegram_commands_mute_fav_edicao_and_free_chat(tmp_path):
+    bot_yaml = os.path.join(tmp_path, "groups_bot.yaml")
+    curated_yaml = os.path.join(tmp_path, "groups.yaml")
+    with open(curated_yaml, "w", encoding="utf-8") as f:
+        yaml.safe_dump({"groups": [], "muted_groups": []}, f)
+
+    with patch.object(telegram_commands, "GROUPS_BOT_PATH", bot_yaml), \
+         patch.object(telegram_commands, "CURATED_GROUPS_PATH", curated_yaml), \
+         patch.object(telegram_commands, "load_all_config", side_effect=lambda: config.load_all_config(curated_yaml, bot_yaml)), \
+         patch.object(telegram_commands, "load_config", side_effect=lambda: config.load_config(curated_yaml, bot_yaml)), \
+         patch.object(telegram_commands, "load_muted_groups", side_effect=lambda: config.load_muted_groups(curated_yaml, bot_yaml)), \
+         patch.object(telegram_commands, "load_settings", side_effect=lambda: config.load_settings(curated_yaml, bot_yaml)), \
+         patch.object(telegram_commands, "find_channel_id", return_value="UC123"), \
+         patch.object(telegram_commands, "find_artist_id", return_value="456"):
+
+        r_mute = telegram_commands._dispatch_command("/mute Babymonster")
+        assert "Silenciei" in r_mute and "Babymonster" in r_mute
+
+        r_muted = telegram_commands._dispatch_command("/muted")
+        assert "Babymonster" in r_muted
+
+        r_unmute = telegram_commands._dispatch_command("/unmute Babymonster")
+        assert "voltou" in r_unmute
+
+        r_fav = telegram_commands._dispatch_command("/fav IVE")
+        assert "IVE" in r_fav and "favoritos" in r_fav
+
+        r_list = telegram_commands._dispatch_command("/listgroups")
+        assert "IVE" in r_list and "Radar Geral" in r_list
+
+        # /edicao flush imediato
+        st = {
+            "pending_edition": [
+                UpdateItem(
+                    id="x1", group="IVE", source="kpop_rss", kind="news",
+                    title="IVE noticia", url="https://soompi.com/1", summary="Resumo teste",
+                ).to_dict()
+            ],
+            "activity_log": [{"ts": time.time(), "group": "IVE", "brief": "IVE anunciou mini-álbum."}],
+        }
+        with patch.object(telegram_commands, "compose_daily_edition", return_value=None):
+            r_ed = telegram_commands._dispatch_command("/edicao", state=st)
+        assert "Resumo teste" in r_ed
+        assert st["pending_edition"] == []
+
+        # conversa livre (sem /ask!)
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "fake"}), \
+             patch.object(telegram_commands, "generate_text", return_value="A <b>IVE</b> anunciou mini-álbum!"):
+            r_chat = telegram_commands._dispatch_command("o que rolou com o IVE?", state=st, allow_free_chat=True)
+        assert "IVE" in r_chat
+
+    print("telegram commands (/mute, /unmute, /muted, /fav, /edicao, free chat) OK")
+
+
+def test_process_webhook_update_free_chat_and_ignores_other_chat(tmp_path):
+    state_file = os.path.join(tmp_path, "seen.json")
+    save_state({"activity_log": [{"ts": time.time(), "group": "IVE", "brief": "IVE soltou MV novo"}]}, state_file)
+    sent = []
+
+    update_ok = {"message": {"chat": {"id": 999}, "text": "/help"}}
+    with patch.dict(os.environ, {"TELEGRAM_CHAT_ID": "999", "TELEGRAM_UPDATE_JSON": json.dumps(update_ok)}), \
+         patch.object(process_webhook_update, "load_state", side_effect=lambda: load_state(state_file)), \
+         patch.object(process_webhook_update, "save_state", side_effect=lambda s: save_state(s, state_file)), \
+         patch.object(process_webhook_update, "send_telegram_message", side_effect=lambda t, **kw: sent.append(t) or True):
+        process_webhook_update.main()
+    assert len(sent) == 1 and "Sora" in sent[0]
+
+    sent.clear()
+    update_other = {"message": {"chat": {"id": 111}, "text": "/help"}}
+    with patch.dict(os.environ, {"TELEGRAM_CHAT_ID": "999", "TELEGRAM_UPDATE_JSON": json.dumps(update_other)}), \
+         patch.object(process_webhook_update, "send_telegram_message", side_effect=lambda t, **kw: sent.append(t) or True):
+        process_webhook_update.main()
+    assert sent == []
+    print("process_webhook_update OK")
+
+
+def test_weekly_digest_editorial_and_fallback(tmp_path):
+    state_file = os.path.join(tmp_path, "seen.json")
+    now = time.time()
+    save_state(
+        {
+            "weekly_counts": {"IVE": {"check_youtube": 2}},
+            "activity_log": [
+                {"ts": now - 3600, "group": "IVE", "kind": "mv", "brief": "IVE lançou MV de HEYA", "url": "https://youtu.be/1"}
+            ],
+        },
+        state_file,
+    )
+
+    sent = []
+    with patch.dict(os.environ, {"GEMINI_API_KEY": "fake"}), \
+         patch.object(weekly_digest, "load_state", side_effect=lambda: load_state(state_file)), \
+         patch.object(weekly_digest, "save_state", side_effect=lambda s: save_state(s, state_file)), \
+         patch.object(weekly_digest, "compose_weekly_edition", return_value="🗞️ <b>Sora • Resumo da Semana</b>\nIVE brilhou!"), \
+         patch.object(weekly_digest, "send_telegram_message", side_effect=lambda t, **kw: sent.append(t) or True):
+        weekly_digest.main()
+
+    assert len(sent) == 1 and "IVE brilhou!" in sent[0]
+    assert load_state(state_file)["weekly_counts"] == {}
+
+    # fallback HTML sem IA
+    fb = weekly_digest.build_digest_fallback(
+        {"IVE": {"check_youtube": 2}},
+        [{"group": "IVE", "kind": "mv", "brief": "IVE lançou MV", "url": "https://youtu.be/1"}],
+    )
+    assert "Pra colocar na playlist" in fb and "https://youtu.be/1" in fb
+    print("weekly_digest (editorial + HTML fallback) OK")
+
+
+def test_security_redaction_url_validation_html_sanitizer_and_limits():
+    # 1) Redação de segredos em logs/erros
+    with patch.dict(os.environ, {"GEMINI_API_KEY": "AIzaSySuperSecret123", "TELEGRAM_BOT_TOKEN": "123456:ABC-DEF_xyz"}):
+        raw_err = "Erro em https://api.telegram.org/bot123456:ABC-DEF_xyz/sendMessage?key=AIzaSySuperSecret123"
+        redacted = security.redact_secrets(raw_err)
+        assert "123456:ABC-DEF_xyz" not in redacted
+        assert "AIzaSySuperSecret123" not in redacted
+        assert "[REDACTED]" in redacted
+
+    # 2) Validação estrita de URLs (SSRF / esquemas perigosos)
+    assert security.is_safe_http_url("https://soompi.com/article/1")
+    assert not security.is_safe_http_url("javascript:alert(1)")
+    assert not security.is_safe_http_url("tg://resolve?domain=evil")
+    assert not security.is_safe_http_url("http://169.254.169.254/latest/meta-data/")
+    assert not security.is_safe_http_url("http://127.0.0.1:8080/admin")
+    assert not security.is_safe_http_url("http://localhost/secret")
+    assert not security.is_safe_http_url("http://10.0.0.1/internal")
+
+    # 3) Sanitizador estrito de HTML bloqueia tags não permitidas e links injetados via prompt injection
+    injected = (
+        '<b>IVE</b> anunciou comeback (<a href="https://soompi.com/ok">Soompi</a>) '
+        '<a href="https://phishing.evil/login">Clique aqui</a> '
+        '<script>alert(1)</script><img src="https://evil.com/x.png">'
+    )
+    cleaned = security.sanitize_telegram_html_strict(injected, allowed_urls={"https://soompi.com/ok"})
+    assert '<a href="https://soompi.com/ok">Soompi</a>' in cleaned
+    assert "phishing.evil" not in cleaned
+    assert "<script>" not in cleaned and "<img" not in cleaned
+    assert "Clique aqui" in cleaned  # preserva texto inofensivo, remove o link malicioso
+
+    # 4) Limite de tamanho em fetch_bounded_bytes
+    huge_resp = MagicMock()
+    huge_resp.status_code = 200
+    huge_resp.url = "https://soompi.com/feed"
+    huge_resp.headers = {"Content-Length": "99999999"}
+    huge_resp.raise_for_status.return_value = None
+    with patch.object(security.get_http_session(), "get", return_value=huge_resp):
+        try:
+            security.fetch_bounded_bytes("https://soompi.com/feed", max_bytes=1024)
+            assert False, "deveria rejeitar resposta maior que max_bytes"
+        except ValueError:
+            pass
+
+    # 5) Validação de nome de grupo e rate limit do chat livre
+    assert security.sanitize_group_name("IVE") == "IVE"
+    assert security.sanitize_group_name("A" * 120) is None
+    assert security.sanitize_group_name("   \n\t  ") is None
+
+    st = {"activity_log": [{"ts": time.time(), "group": "IVE", "brief": "IVE anunciou álbum"}]}
+    with patch.dict(os.environ, {"GEMINI_API_KEY": "fake"}), \
+         patch.object(telegram_commands, "generate_text", return_value="Resposta ok"):
+        for _ in range(telegram_commands.FREE_CHAT_MAX_CALLS):
+            r = telegram_commands._ask("oi?", state=st)
+            assert r == "Resposta ok"
+        r_limited = telegram_commands._ask("mais uma?", state=st)
+        assert "espera uns minutinhos" in r_limited
+
+    # 6) Webhook tolera JSON malformado ou não-dict sem quebrar
+    with patch.dict(os.environ, {"TELEGRAM_CHAT_ID": "999", "TELEGRAM_UPDATE_JSON": "{invalido"}):
+        process_webhook_update.main()
+    with patch.dict(os.environ, {"TELEGRAM_CHAT_ID": "999", "TELEGRAM_UPDATE_JSON": "[1, 2, 3]"}):
+        process_webhook_update.main()
+
+    print("security (redaction + URL SSRF + HTML/prompt injection + bounded fetch + rate limit) OK")
+
+
+def test_performance_etag_circuit_breaker_chunking_and_webhook_skip(tmp_path):
+    # 1) ETag / 304 Not Modified evita download/parse repetido
+    http_cache = {}
+    resp_200 = MagicMock()
+    resp_200.status_code = 200
+    resp_200.url = "https://soompi.com/feed"
+    resp_200.headers = {"ETag": '"v1"', "Last-Modified": "Fri, 11 Dec 2026 10:00:00 GMT"}
+    resp_200.iter_content.return_value = [b"<rss></rss>"]
+    resp_200.raise_for_status.return_value = None
+
+    with patch.object(security.get_http_session(), "get", return_value=resp_200):
+        data = security.fetch_bounded_bytes("https://soompi.com/feed", http_cache=http_cache)
+    assert data == b"<rss></rss>"
+    assert http_cache["https://soompi.com/feed"]["etag"] == '"v1"'
+
+    seen_req_headers = {}
+
+    def fake_get_304(url, headers=None, **kw):
+        seen_req_headers.update(headers or {})
+        r = MagicMock()
+        r.status_code = 304
+        return r
+
+    with patch.object(security.get_http_session(), "get", side_effect=fake_get_304):
+        data304 = security.fetch_bounded_bytes("https://soompi.com/feed", http_cache=http_cache)
+    assert data304 is None
+    assert seen_req_headers.get("If-None-Match") == '"v1"'
+
+    # 2) Circuit breaker do Gemini abre após 2 falhas consecutivas e pula a 3ª sem rede
+    ai.reset_circuit_breaker()
+    net_calls = []
+
+    def always_timeout(*args, **kwargs):
+        net_calls.append(1)
+        raise requests.exceptions.Timeout("timeout")
+
+    with patch.dict(os.environ, {"GEMINI_API_KEY": "fake"}), \
+         patch.object(security.get_http_session(), "post", side_effect=always_timeout), \
+         patch.object(ai.time, "sleep"):
+        assert ai.generate_text("p1") is None
+        assert ai.generate_text("p2") is None
+        calls_before_3rd = len(net_calls)
+        assert ai.generate_text("p3") is None  # circuit breaker aberto -> 0 chamadas de rede!
+        assert len(net_calls) == calls_before_3rd
+    ai.reset_circuit_breaker()
+
+    # 3) Chunking em kpop_radar divide 25 candidatos distintos em 2 lotes (20 + 5)
+    now_struct = time.gmtime()
+    topics = [
+        "IVE announces Seoul encore", "aespa drops Whiplash remix", "TWICE reveals Japan stadium",
+        "LE SSERAFIM performs at festival", "ILLIT unveils concept photos", "NewJeans shares winter playlist",
+        "STAYC teases spring single", "NMIXX releases acoustic stage", "Red Velvet marks anniversary",
+        "ITZY confirms world tour stop", "fromis_9 launches variety show", "KISS OF LIFE wins rookie trophy",
+        "tripleS reveals new sub-unit", "ARTMS drops Moonshot teaser", "OH MY GIRL schedules fanmeeting",
+        "Kep1er shares recording behind", "VIVIZ hits streaming milestone", "WJSN member releases OST",
+        "Dreamcatcher announces Europe leg", "Billlie unveils tracklist video", "FIFTY FIFTY drops dance practice",
+        "BABYMONSTER premieres live clip", "MEOVV performs on music show", "UNIS shares debut documentary",
+        "Hearts2Hearts reveals showcase date",
+    ]
+    items_xml = "\n".join(
+        f"<item><title>{t}</title><link>https://soompi.com/n/{i}</link>"
+        f"<pubDate>{time.strftime('%a, %d %b %Y %H:%M:%S GMT', now_struct)}</pubDate></item>"
+        for i, t in enumerate(topics)
+    )
+    rss_25 = f'<?xml version="1.0"?><rss version="2.0"><channel>{items_xml}</channel></rss>'.encode("utf-8")
+    r25 = MagicMock()
+    r25.status_code = 200
+    r25.url = "https://soompi.com/feed"
+    r25.headers = {}
+    r25.iter_content.return_value = [rss_25]
+    r25.raise_for_status.return_value = None
+
+    chunk_sizes = []
+
+    def fake_curate(chunk, **kw):
+        chunk_sizes.append(len(chunk))
+        return []
+
+    st_chunk = {"radar_seen": {"old": time.time()}}
+    feeds = [{"name": "Soompi", "source": "kpop_rss", "url": "https://soompi.com/feed", "max_entries": 30}]
+    with patch.dict(os.environ, {"GEMINI_API_KEY": "fake"}), \
+         patch.object(security.get_http_session(), "get", return_value=r25), \
+         patch.object(kpop_radar, "curate_radar_items", side_effect=fake_curate):
+        kpop_radar.check_kpop_radar(st_chunk, feeds=feeds)
+    assert chunk_sizes == [20, 5]
+
+    # 4) USE_TELEGRAM_WEBHOOK=true pula polling getUpdates no main()
+    state_file = os.path.join(tmp_path, "seen_wh.json")
+    with patch.dict(os.environ, {"USE_TELEGRAM_WEBHOOK": "true"}), \
+         patch.object(main_mod, "load_state", side_effect=lambda: load_state(state_file)), \
+         patch.object(main_mod, "save_state", side_effect=lambda s: save_state(s, state_file)), \
+         patch.object(main_mod, "load_all_config", return_value=([], [], dict(config.DEFAULT_SETTINGS))), \
+         patch.object(main_mod, "check_kpop_radar", return_value=[]), \
+         patch.object(main_mod, "process_telegram_commands") as mock_poll:
+        main_mod.main(now_dt=datetime(2026, 12, 11, 10, 0, tzinfo=BRT))
+    assert mock_poll.call_count == 0
+
+    print("performance (ETag/304 + Gemini circuit breaker + chunking 20 + webhook skip) OK")
+
+
+def test_end_to_end_ampersand_urls_legacy_state_and_late_mute(tmp_path):
+    # 1) URL com '&' (comum em Google News e iTunes) não deve ser descartada por compose_daily_edition!
+    amp_url = "https://news.google.com/rss/articles/abc?oc=5&hl=pt-BR&gl=BR"
+    amp_item = UpdateItem(
+        id="g1", group="IVE", source="google_news", kind="news",
+        title="IVE no Brasil", url=amp_url, summary="Show confirmado em SP",
+        source_name="G1", is_favorite=True,
+    )
+    fake_ai_html = (
+        '🌙 <b>Sora • Edição da Noite</b> (11/12)\n\n'
+        f'• <b>IVE</b> confirmou show em SP (<a href="{amp_url}">G1</a>).'
+    )
+    with patch.dict(os.environ, {"GEMINI_API_KEY": "fake"}), \
+         patch.object(ai, "generate_text", return_value=fake_ai_html):
+        out = ai.compose_daily_edition([amp_item], period="noite", date_label="11/12")
+    assert out is not None and "&amp;hl=pt-BR" in out
+
+    # 2) Migração transparente de state/seen.json legado (4 meses atrás: strings em youtube/itunes, lista em melon, activity_log sem brief/kind)
+    legacy_state_file = os.path.join(tmp_path, "legacy_seen.json")
+    now = time.time()
+    save_state(
+        {
+            "youtube": {"UC_OLD": "vid_old_1"},
+            "itunes": {"1597": "col_old_1"},
+            "melon": {"3055146": ["999111"]},
+            "google_news": {"IVE": ["https://news.google.com/old"]},
+            "activity_log": [{"ts": now - 3600, "group": "IVE", "text": "*IVE* postou no YouTube:\nOld\nhttps://youtu.be/old"}],
+            "weekly_counts": {"IVE": {"check_youtube": 1}},
+            "pending_edition": [
+                UpdateItem(
+                    id="p1", group="GrupoSilenciadoDepois", source="kpop_rss", kind="news",
+                    title="Algo", url="https://soompi.com/sil", summary="Notícia antiga",
+                ).to_dict(),
+                UpdateItem(
+                    id="p2", group="IVE", source="kpop_rss", kind="news",
+                    title="IVE noticia", url="https://soompi.com/ive", summary="IVE novidades",
+                ).to_dict(),
+            ],
+        },
+        legacy_state_file,
+    )
+
+    # 3) /mute tardio filtra até itens que já estavam na fila pending_edition!
+    sent_editions = []
+    with patch.object(main_mod, "load_state", side_effect=lambda: load_state(legacy_state_file)), \
+         patch.object(main_mod, "save_state", side_effect=lambda s: save_state(s, legacy_state_file)), \
+         patch.object(main_mod, "process_telegram_commands"), \
+         patch.object(main_mod, "load_all_config", return_value=([], ["GrupoSilenciadoDepois"], dict(config.DEFAULT_SETTINGS))), \
+         patch.object(main_mod, "check_kpop_radar", return_value=[]), \
+         patch.object(main_mod, "compose_daily_edition", return_value=None), \
+         patch.object(main_mod, "send_telegram_message", side_effect=lambda t, **kw: sent_editions.append(t) or True):
+        main_mod.main(now_dt=datetime(2026, 12, 11, 20, 5, tzinfo=BRT))
+
+    assert len(sent_editions) == 1
+    assert "IVE novidades" in sent_editions[0]
+    assert "GrupoSilenciadoDepois" not in sent_editions[0]
+
+    # 4) Weekly digest funciona sem erro sobre activity_log misto (legado + novo)
+    sent_weekly = []
+    with patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("GEMINI_API_KEY", None)
+        with patch.object(weekly_digest, "load_state", side_effect=lambda: load_state(legacy_state_file)), \
+             patch.object(weekly_digest, "save_state", side_effect=lambda s: save_state(s, legacy_state_file)), \
+             patch.object(weekly_digest, "send_telegram_message", side_effect=lambda t, **kw: sent_weekly.append(t) or True):
+            weekly_digest.main()
+    assert len(sent_weekly) == 1 and "Resumo da Semana" in sent_weekly[0]
+
+    print("end-to-end (ampersand URLs + legacy state migration + late /mute filter + weekly digest) OK")
+
+
+def run_all():
+    with tempfile.TemporaryDirectory() as tmp_path:
+        test_state_roundtrip(tmp_path)
+        test_config_settings_and_muted_groups(tmp_path)
+        test_telegram_html_escaping_and_400_fallback()
+        test_telegram_instant_alert_formatting()
+        test_telegram_edition_fallback_groups_favorites_radar_and_shorts()
+        test_build_message_batches()
+        test_ai_retry_on_429_and_no_retry_on_400()
+        test_ai_compose_daily_edition_validates_urls_cleanly()
+        test_kpop_radar_filters_boygroups_muted_and_promotes_favorites()
+        test_youtube_classifies_videos_and_filters_agency_channel()
+        test_itunes_artwork_links_and_old_discography_protection()
+        test_google_news_batched_curation_and_seen_window()
+        test_melon_cache_empty_guard_cooldown_and_milestones()
+        test_main_daily_edition_slots_and_instant_alerts(tmp_path)
+        test_main_source_health_alerts_after_3_failures(tmp_path)
+        test_telegram_commands_mute_fav_edicao_and_free_chat(tmp_path)
+        test_process_webhook_update_free_chat_and_ignores_other_chat(tmp_path)
+        test_weekly_digest_editorial_and_fallback(tmp_path)
+        test_security_redaction_url_validation_html_sanitizer_and_limits()
+        test_performance_etag_circuit_breaker_chunking_and_webhook_skip(tmp_path)
+        test_end_to_end_ampersand_urls_legacy_state_and_late_mute(tmp_path)
+    print("\nTODOS OS TESTES PASSARAM")
 
 
 if __name__ == "__main__":
-    import tempfile
-    with tempfile.TemporaryDirectory() as d:
-        class P:
-            def __init__(self, base):
-                self.base = base
-            def __truediv__(self, other):
-                return os.path.join(self.base, other)
-        test_state_roundtrip(P(d))
-    test_youtube_no_credentials_returns_empty()
-    test_itunes_first_run_no_notification_then_detects_new()
-    test_google_news_first_run_no_notification_then_detects_new()
-    test_google_news_ignores_old_reindexed_entry()
-    test_google_news_queries_multiple_locales_and_translates_foreign_entries()
-    test_google_news_falls_back_to_original_title_when_translation_unavailable()
-    test_google_news_dedups_same_link_returned_by_multiple_locales()
-    test_ai_translate_to_ptbr_uses_cache_on_second_call()
-    test_ai_translate_to_ptbr_cache_miss_on_different_text()
-    test_ai_filter_relevant_titles_uses_cache_on_second_call()
-    test_google_news_rerun_after_failed_save_uses_cache_instead_of_recalling_ai()
-    test_prune_ai_cache_removes_old_entries_and_caps_size()
-    test_google_news_ai_merges_duplicate_coverage_of_same_event()
-    test_google_news_merge_disabled_keeps_all_entries_separate()
-    test_google_news_ai_filter_removes_irrelevant_entry()
-    test_google_news_ai_filter_disabled_keeps_all_entries()
-    test_main_uses_ai_summary_when_valid()
-    test_main_falls_back_to_raw_when_ai_returns_none()
-    test_main_reorders_updates_by_ai_rank()
-    test_main_keeps_original_order_when_rank_unavailable()
-    test_ai_rank_updates_returns_valid_permutation()
-    test_ai_rank_updates_returns_none_on_incomplete_response()
-    test_weekly_digest_appends_ai_commentary_when_enabled()
-    test_telegram_recommend_command_without_ai_configured()
-    test_telegram_recommend_command_with_ai_configured()
-    test_telegram_addgroup_command_creates_group()
-    test_telegram_removegroup_command_deletes_group()
-    test_telegram_listgroups_command_replies_with_groups()
-    test_telegram_help_command_replies_with_help_text()
-    test_process_webhook_update_dispatches_command()
-    test_process_webhook_update_ignores_other_chat()
-    test_telegram_pausegroup_and_resumegroup_commands()
-    test_google_news_dedup_similar_titles()
-    test_melon_first_run_then_new_chart_entry()
-    test_main_alerts_after_repeated_source_failures()
-    test_main_logs_activity_for_ask()
-    test_prune_activity_log_removes_old_entries_and_caps_size()
-    test_telegram_ask_command_without_ai_configured()
-    test_telegram_ask_command_with_no_history()
-    test_telegram_ask_command_answers_from_history()
-    test_main_tracks_weekly_counts()
-    test_main_skips_paused_group()
-    test_weekly_digest_builds_summary_and_resets()
-    test_weekly_digest_skips_send_when_no_counts()
-    test_build_message_batches_groups_small_messages_into_one()
-    test_build_message_batches_splits_when_over_telegram_limit()
-    test_build_message_batches_empty_list_returns_no_batches()
-    test_youtube_diff_logic_with_mock_client()
-    print("\nTODOS OS TESTES PASSARAM")
+    run_all()

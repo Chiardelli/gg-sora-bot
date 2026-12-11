@@ -1,40 +1,43 @@
-# Configuração dos grupos/idols que o bot vai monitorar.
+# Configuração da Sora (Radar de Girl Groups + Grupos Favoritos).
 #
-# Cada bloco abaixo é um "grupo" (ou pode ser uma idol solo). Todos os campos
-# de fonte são OPCIONAIS — se você não quiser monitorar iTunes pra um grupo,
-# por exemplo, é só remover ou deixar a lista vazia ([]).
+# Mesmo com `groups: []` abaixo, a Sora já acompanha TODA a cena de girl groups
+# automaticamente pelo Radar Geral (Soompi, NME, r/kpop), descartando 100% de
+# boy groups.
 #
-# Veja o README.md para instruções detalhadas de como encontrar cada ID.
+# Use `/mute NomeDoGrupo` no Telegram pra silenciar qualquer grupo que não te
+# interesse, e `/fav NomeDoGrupo` pra acompanhar os seus favoritos bem de perto
+# (YouTube + lançamentos com capa no iTunes/Spotify + notícias).
 
+settings:
+  # Radar Geral de Girl Groups (cobre todos os GGs + novos debuts automaticamente)
+  radar_enabled: true
+  # Inclui solistas femininas de K-pop (ex: solos de integrantes de GGs, IU, Taeyeon, etc.)
+  include_female_soloists: true
+  # Fuso horário usado pras Edições Diárias
+  timezone: "America/Sao_Paulo"
+  # Horários das Edições Diárias (almoço e noite, horário de Brasília)
+  edition_hours: [12, 20]
+  # Envia MV oficial novo e álbum/single novo na hora (plantão com capa e botões)
+  instant_mv_and_releases: true
+
+# Grupos/solistas silenciados manualmente (também dá pra usar `/mute Nome` no Telegram)
+muted_groups: []
+
+# Grupos favoritos monitorados de perto (também dá pra adicionar via `/fav Nome` no Telegram)
 groups: []
 
-# Exemplo de bloco (copie e descomente pra adicionar um grupo manualmente
-# aqui — grupos adicionados via /addgroup no Telegram vão em
-# config/groups_bot.yaml e são mesclados automaticamente com esse arquivo):
+# Exemplo de bloco de grupo favorito (opcional — copie e descomente se quiser):
 #
 # groups:
-#   - name: "Nome Do Grupo"
-#     # IDs de canal do YouTube (começam com "UC..."). Um grupo pode ter mais
-#     # de um canal oficial (ex: canal do grupo + canal da agência).
+#   - name: "IVE"
+#     aliases: ["아이브"]
+#     korean_name: "아이브"
 #     youtube_channel_ids:
-#       - "UCxxxxxxxxxxxxxxxxxxxxxxx"
-#
-#     # IDs numéricos de artista no iTunes/Apple Music (usados só pra saber a
-#     # data de lançamento de álbum/single — geralmente sai junto no Spotify).
-#     # Pra achar: https://itunes.apple.com/search?term=NOME+DO+GRUPO&entity=musicArtist
-#     # e pegue o campo "artistId" do resultado certo.
+#       - "UC-Fnix71vRP64WXeo0ikd0Q"
+#     # Se colocar canal de agência (ex: STARSHIP, HYBE, JYP), ative pra filtrar só vídeos do grupo:
+#     youtube_filter_by_name: false
 #     itunes_artist_ids:
-#       - "000000000"
-#
-#     # Termo de busca usado no Google News RSS. Capriche pra evitar ruído
-#     # (ex: adicionar "kpop" ajuda a filtrar resultados irrelevantes).
-#     google_news_query: "Nome Do Grupo kpop"
-#
-#     # ID numérico de artista no Melon (opcional). Pra achar: busque o grupo
-#     # em melon.com, abra a página do artista e pegue o número depois de
-#     # "artistId=" na URL.
-#     melon_artist_id: "0000000"
-#
-#     # Pausa esse grupo (para de checar todas as fontes) sem precisar
-#     # remover o bloco. Também dá pra fazer isso por /pausegroup no Telegram.
+#       - "1597821242"
+#     google_news_query: "IVE kpop"
+#     melon_artist_id: "3055146"
 #     paused: false

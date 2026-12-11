@@ -8,12 +8,13 @@ permissions:
   contents: read
 
 concurrency:
-  group: telegram-webhook
+  group: sora-state
   cancel-in-progress: false
 
 jobs:
   handle:
     runs-on: ubuntu-latest
+    timeout-minutes: 4
     steps:
       - name: Checkout do repositório
         uses: actions/checkout@v4

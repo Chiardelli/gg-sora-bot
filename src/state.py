@@ -1,8 +1,8 @@
-"""Persiste o que já foi visto (vídeos, lançamentos, notícias, eventos)
-em state/seen.json, pra não notificar a mesma coisa duas vezes.
+"""Persiste o que já foi visto (vídeos, lançamentos, notícias, radar, fila da
+Edição Diária e histórico recente) em state/seen.json.
 
-Como o GitHub Actions roda em máquinas efêmeras, o workflow commita esse
-arquivo de volta no repositório a cada execução (veja .github/workflows).
+No GitHub Actions, esse arquivo e `config/groups_bot.yaml` são preservados no
+cache privado do Actions entre execuções (fora do git).
 """
 import json
 import os

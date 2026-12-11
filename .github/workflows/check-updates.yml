@@ -2,22 +2,33 @@ name: Checar novidades das idols
 
 on:
   schedule:
-    # roda todo início de hora. Ajuste pra "*/30 * * * *" (a cada 30 min)
-    # se quiser mais frequência — veja o README pra notas sobre cota do
-    # GitHub Actions antes de aumentar a frequência num repositório privado.
+    # roda todo início de hora: envia MV/álbum na hora (plantão) e acumula o
+    # resto pras Edições Diárias (almoço às 12h e noite às 20h BRT).
     - cron: "0 * * * *"
-  workflow_dispatch: {} # permite rodar manualmente pela aba "Actions" do GitHub
+  workflow_dispatch:
+    inputs:
+      force_edition:
+        description: "Enviar a edição acumulada agora (mesmo fora do horário)"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
 
 permissions:
   contents: read
 
+# grupo único compartilhado com telegram-webhook.yml e weekly-digest.yml pra
+# evitar race condition sobrescrevendo o cache de state/grupos
 concurrency:
-  group: check-updates
+  group: sora-state
   cancel-in-progress: false
 
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 8
     steps:
       - name: Checkout do repositório
         uses: actions/checkout@v4
@@ -47,6 +58,8 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           YOUTUBE_API_KEY: ${{ secrets.YOUTUBE_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          FORCE_SEND_EDITION: ${{ inputs.force_edition || 'false' }}
+          USE_TELEGRAM_WEBHOOK: ${{ vars.USE_TELEGRAM_WEBHOOK || 'false' }}
         run: python src/main.py
 
       - name: Salvar dados privados atualizados no cache

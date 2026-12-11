@@ -2,20 +2,21 @@ name: Resumo semanal
 
 on:
   schedule:
-    # toda segunda-feira às 09:00 UTC
+    # toda segunda-feira às 09:00 UTC (06:00 BRT)
     - cron: "0 9 * * 1"
-  workflow_dispatch: {} # permite rodar manualmente pela aba "Actions" do GitHub
+  workflow_dispatch: {}
 
 permissions:
   contents: read
 
 concurrency:
-  group: weekly-digest
+  group: sora-state
   cancel-in-progress: false
 
 jobs:
   digest:
     runs-on: ubuntu-latest
+    timeout-minutes: 8
     steps:
       - name: Checkout do repositório
         uses: actions/checkout@v4
