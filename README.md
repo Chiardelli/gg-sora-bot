@@ -1,69 +1,114 @@
 # Sora
 
-> Seu radar de girl groups de K-pop no Telegram — feito pra ficar bem informada sem precisar de redes sociais. ˚.🎀༘⋆
+> Sua companheira editorial e interativa de **girl groups e solistas femininas de K-pop** no Telegram, feita pra ficar bem informada e explorar música de verdade sem precisar de redes sociais. ˚.🎀༘⋆
+
+---
 
 ## O que é
 
-A Sora acompanha a cena de **girl groups de K-pop** (+ solistas femininas) e entrega tudo mastigado no Telegram, sem boy groups, sem ruído de timeline e sem links gigantes poluindo o chat.
+A **Sora** acompanha a cena feminina de K-pop da **2ª geração (incluindo grupos nugu e joias escondidas) até os debuts mais recentes**, entregando tudo mastigado no Telegram com **zero boy groups**, **zero fofoca tosca coreana** e **zero links poluindo o chat**.
 
-Ela trabalha em **2 camadas**:
+Ela combina **3 pilares**:
 
-1. **📡 Radar Geral de Girl Groups (automático):** monitora fontes agregadoras da cena K-pop (Soompi, NME K-pop e Reddit `r/kpop`), filtra 100% de boy groups/solistas masculinos via IA, cobre novos debuts automaticamente e respeita sua lista de silenciados (`/mute`).
-2. **💖 Favoritos (opcional, via `/fav` ou `config/groups.yaml`):** acompanha seus grupos preferidos bem de perto — YouTube (classificando MV oficial, Teaser, Vídeo e Shorts agrupados), iTunes/Apple Music (com capa em alta resolução e botões diretos pro Spotify e YouTube Music), Google News e Melon Top 100.
+1. **Radar Geral de Girl Groups (automático):** monitora fontes agregadoras (Soompi, NME K-pop, `r/kpop` e `r/kpopthoughts`), aplica filtro determinístico + IA para bloquear 100% de boy groups/solistas masculinos, cobre novos debuts automaticamente e respeita sua lista de silenciados (`/mute`).
+2. **Favoritos (opcional, via `/fav` ou `config/groups.yaml`):** acompanha seus grupos preferidos de perto — YouTube (classificando MV oficial, Teaser, Vídeo e Shorts agrupados), iTunes/Apple Music (capa em alta resolução + botões pro Spotify e YouTube Music), Google News e Melon Top 100.
+3. **Modo Agêntico & Conversa com Memória:** ao conversar livremente, a Sora decide sozinha quando pesquisar catálogos musicais (iTunes), Wikipedia, web ao vivo (DuckDuckGo + Google News) e radar de notícias — e vai aprendendo seu gosto musical com o tempo.
+
+---
 
 ## Ritmo de entrega (anti-redes sociais)
 
-- **🎬💿 Plantão imediato:** saiu **MV oficial novo** ou **álbum/single novo**? Chega na hora com capa/thumbnail e botões rápidos (`▶️ YouTube`, `🎧 Spotify`, `🍎 Apple Music`).
-- **☀️🌙 Edições Diárias (Almoço às 12h e Noite às 20h BRT):** notícias, anúncios de comeback, teasers, charts e vídeos acumulam numa fila e saem como um boletim limpo, amigável e fácil de ler em 1 minuto — com links discretos em HTML e sem repetir o mesmo assunto ao longo dos dias.
-- **🗞️ Resumo Semanal:** toda segunda-feira, uma retrospectiva real dos maiores acontecimentos e lançamentos da semana.
+- **Plantão imediato:** saiu **MV oficial novo** ou **álbum/single novo**? Chega na hora com capa/thumbnail e botões rápidos (`▶️ YouTube`, `🎧 Spotify`, `🍎 Apple Music`).
+- **☀️🌙 Edições Diárias (Almoço às 12h e Noite às 20h BRT):** notícias, anúncios de comeback, teasers, charts e vídeos acumulam numa fila e saem como um boletim limpo e fácil de ler — sem repetir o mesmo assunto ao longo dos dias. À noite também inclui pílula editorial, lembrete de véspera de comebacks e até 2 selcas/traduções de Bubble novas.
+- **🎧 Check-in de Mood (Sexta às 17h BRT):** pergunta como está seu mood da semana com botões clicáveis para montar sua playlist.
+- **🗞️ Resumo Semanal (Segunda-feira):** retrospectiva editorial dos maiores acontecimentos e lançamentos da semana.
+
+---
 
 ## Comandos no Telegram
 
-- **`/album [Álbum - Grupo]`** — explora um álbum faixa a faixa com **capa 600×600** (quem compôs e produziu, o que foi feito no instrumental/arranjo, bastidores e tradução + significado da letra), com botões `⏭️ Próxima faixa`, `🎹 Mais do instrumental` e `📖 Mais da letra`.
-- **`/estante`** — mostra sua Estante de Álbuns explorados com botões pra retomar qualquer disco exatamente de onde parou.
-- **`/faixa Música - Grupo`** — Raio-X completo de uma música específica.
-- **`/selcas [grupo]`** — envia **selcas novas** (com upload direto da foto no chat, sem links pro Instagram/Twitter!), traduções de Bubble/Weverse e interações divertidas com legenda da Sora (também chegam até 2 por noite automaticamente).
-- **`/calendario`** — agenda automática de próximos comebacks e debuts de girl groups (com lembrete automático na véspera!).
-- **`/mood`** — abre 10 moods clicáveis + opção de descrição personalizada pra Sora montar sua seleção musical de girl groups e solistas femininas com links pro Spotify e YouTube Music (e botões `❤️ Amei` / `👎 Não é minha vibe` pra calibrar seu gosto).
-- **`/playlist sua descrição`** — descreva detalhadamente o estilo/vibe que você quer ouvir e a Sora monta uma playlist comentada sob medida (misturando titles e b-sides!).
-- **`/coluna [tema]`** — mini-coluna em texto estilo *@kpoppersensato* analisando conceitos, eras, evolução musical ou bastidores de girl groups.
-- **`/curiosidade [grupo]`** — curiosidade real sobre integrantes ou bastidores criativos (zero fofoca tosca coreana).
-- **`/buzz`** (ou `/trending`) — pesquisa o que tá em alta hoje na bolha de girl groups (usando Google Search Grounding do Gemini).
-- **`/descobrir`** (ou `/recommend`) — sugere novos girl groups (title + b-side) com base nos seus favoritos e no seu perfil de gosto.
-- **`/edicao`** (ou `/agora`) — envia imediatamente a edição acumulada (enxuta, máx. 5 destaques contados pela Sora).
-- **`/mute NomeDoGrupo`** / **`/unmute`** / **`/muted`** — silencia ou gerencia grupos que você não quer ver.
-- **`/fav NomeDoGrupo`** / **`/unfav`** / **`/listgroups`** — acompanha seus girl groups favoritos de perto (YouTube + lançamentos).
-- **`/help`** — mostra a lista de comandos.
-- **Conversa livre com memória:** mande mensagens normais direto no chat — a Sora lembra das últimas trocas e vai aprendendo seu gosto musical! *(Mensagens de conversa livre são enviadas à API do Google Gemini com janela enxuta e rate limit para economizar tokens.)*
+| Comando | O que faz |
+|---|---|
+| `/album Álbum - Grupo` | Explora um álbum **faixa a faixa** com **capa 600×600**: quem compôs e produziu, segredos do instrumental/arranjo, bastidores e tradução + significado da letra — com botões `⏭️ Próxima faixa`, `🎹 Mais do instrumental` e `📖 Mais da letra`. |
+| `/estante` | Mostra sua **Estante de Álbuns** explorados com botões pra retomar qualquer disco exatamente de onde parou. |
+| `/faixa Música - Grupo` | Raio-X completo de uma música específica (produção, instrumental, história e letra). |
+| `/selcas [grupo]` | Envia **selcas novas** (upload direto da foto no chat, sem links pro Instagram/Twitter!), traduções de Bubble/Weverse e interações divertidas com legenda da Sora — filtra pela data `YYMMDD` pra barrar throwbacks. |
+| `/calendario` | Agenda automática dos próximos comebacks e debuts de girl groups (com lembrete automático na véspera). |
+| `/mood` | Abre **10 moods clicáveis** + opção de **descrever sua própria vibe** pra Sora montar sua seleção com links pro Spotify e YouTube Music (e botões `❤️ Amei` / `👎 Não é minha vibe` pra calibrar seu gosto). |
+| `/playlist descrição` | Descreva o estilo/clima/referências que você quer ouvir e a Sora monta uma playlist comentada sob medida (misturando titles e b-sides, sem repetir faixas recentes). |
+| `/coluna [tema]` | Mini-coluna editorial analisando conceitos, eras, produção musical ou bastidores da indústria de girl groups. |
+| `/curiosidade [grupo]` | Curiosidade real sobre integrantes ou bastidores criativos (zero fofoca vazia). |
+| `/buzz` (ou `/trending`) | Pesquisa o que está em alta hoje na bolha de girl groups. |
+| `/descobrir` (ou `/recommend`) | Sugere novos girl groups (title + b-side) com base nos seus favoritos e no seu perfil de gosto. |
+| `/edicao` (ou `/agora`) | Envia imediatamente a edição acumulada. |
+| `/mute` / `/unmute` / `/muted` | Silencia ou gerencia grupos que você não quer receber. |
+| `/fav` / `/unfav` / `/listgroups` | Gerencia seus girl groups favoritos monitorados de perto. |
+| `/help` | Mostra a lista de comandos. |
+| *Mensagem livre* | Converse normalmente no chat — a Sora pesquisa ao vivo quando precisa, lembra do contexto e salva suas preferências! |
+
+---
 
 ## O que ela monitora
 
 | Fonte | O que detecta | Precisa de quê |
 |---|---|---|
-| Radar Geral (`kpop_radar.py`) | MVs, lançamentos, comebacks, debuts e notícias de todos os girl groups (Soompi, NME, r/kpop) | `GEMINI_API_KEY` (recomendada pro filtro inteligente anti-boygroup e resumos em pt-BR) |
-| YouTube (Favoritos) | MVs oficiais (urgente!), Teasers, Vídeos e Shorts agrupados | `YOUTUBE_API_KEY` (gratuita) |
-| iTunes/Apple Music (Favoritos) | Álbuns/singles novos com capa 600×600 + links Spotify/YT Music | Nada (API pública) |
-| Google News (Favoritos) | Notícias em pt-BR, en-US, ko e ja resumidas e deduplicadas | Nada (RSS público) |
-| Melon Top 100 (Favoritos) | Estreias no Top 100 (com cooldown anti-oscilação), Top 10 e #1 | Nada |
+| Radar Geral (`src/sources/kpop_radar.py`) | MVs, lançamentos, comebacks, debuts e notícias de girl groups (Soompi, NME, `r/kpop`, `r/kpopthoughts`) | `GEMINI_API_KEY` (recomendada) |
+| Selcas & Bubble (`src/sources/sns_selcas.py`) | Selcas novas (filtro `YYMMDD` ≤ 2 dias), traduções de Bubble/Weverse e interações com upload direto da imagem | Nada (RSS público + fallback de bytes) |
+| Calendário (`src/comeback_calendar.py`) | Datas de comebacks/debuts extraídas de notícias + busca ao vivo + lembrete na véspera | Nada (IA opcional pra extração) |
+| Busca Agêntica (`src/agent.py`) | Catálogo iTunes, Wikipedia, DuckDuckGo e Google News ao vivo (cobre de 2ª geração a debuts atuais) | `GEMINI_API_KEY` |
+| YouTube (`src/sources/youtube.py`) | MVs oficiais (plantão imediato), Teasers, Vídeos e Shorts agrupados dos favoritos | `YOUTUBE_API_KEY` (opcional/gratuita) |
+| iTunes/Apple Music (`src/sources/itunes.py`) | Álbuns/singles novos + capas 600×600 + links Spotify/YT Music | Nada (API pública) |
+| Google News (`src/sources/google_news.py`) | Notícias dos favoritos em pt-BR, en-US, ko e ja resumidas e deduplicadas | Nada (RSS público) |
+| Melon Top 100 (`src/sources/melon.py`) | Estreias no Top 100 (com cooldown anti-oscilação), Top 10 e #1 | Nada |
 
-## Configuração & Secrets no GitHub
+---
 
-No repositório: **Settings > Secrets and variables > Actions > New repository secret**:
+## Como usar (Fork + GitHub Actions)
 
-- `TELEGRAM_BOT_TOKEN` — token do [@BotFather](https://t.me/BotFather)
-- `TELEGRAM_CHAT_ID` — seu chat ID (via [@userinfobot](https://t.me/userinfobot))
-- `GEMINI_API_KEY` — chave gratuita do [Google AI Studio](https://aistudio.google.com/apikey) (habilita curadoria anti-boygroup, resumos em pt-BR, deduplicação entre execuções, Edições Diárias com a voz da Sora e conversa livre)
-- `YOUTUBE_API_KEY` — opcional, usada pros canais de YouTube dos seus grupos favoritos
+O projeto roda **100% grátis** no GitHub Actions (sem precisar de servidor próprio):
 
-Em `config/groups.yaml` você pode ajustar preferências como `edition_hours` (padrão `[12, 20]` BRT), `include_female_soloists` (`true`/`false`), `instant_mv_and_releases` (`true`/`false`) e `muted_groups`.
+1. **Faça um fork** deste repositório.
+2. Crie um bot no Telegram falando com o [@BotFather](https://t.me/BotFather) e pegue seu Chat ID com o [@userinfobot](https://t.me/userinfobot).
+3. Gere uma chave gratuita do Gemini no [Google AI Studio](https://aistudio.google.com/apikey).
+4. No seu fork, vá em **Settings → Secrets and variables → Actions → New repository secret** e adicione:
+   - `TELEGRAM_BOT_TOKEN` — token do BotFather *(obrigatório)*
+   - `TELEGRAM_CHAT_ID` — seu chat ID *(obrigatório)*
+   - `GEMINI_API_KEY` — chave da API do Gemini *(altamente recomendada)*
+   - `YOUTUBE_API_KEY` — chave da YouTube Data API v3 *(opcional, para monitorar canais dos favoritos)*
+   - `SORA_CUSTOM_PROMPT` — persona/tom de voz customizado da Sora *(opcional — veja abaixo)*
+5. Ajuste preferências opcionais em [`config/groups.yaml`](config/groups.yaml) (`edition_hours`, `include_female_soloists`, `selcas_enabled`, `calendar_reminders_enabled`, `muted_groups`, etc.).
+6. *(Opcional — comandos instantâneos)* Para responder mensagens e botões em segundos em vez de esperar o cron horário, faça deploy do relay em [`cloudflare-worker/`](cloudflare-worker/):
+   - Troque `GITHUB_REPO` em [`cloudflare-worker/wrangler.toml`](cloudflare-worker/wrangler.toml) pelo seu `usuario/repositorio`;
+   - Configure os segredos no Worker com `wrangler secret put TELEGRAM_WEBHOOK_SECRET`, `wrangler secret put GITHUB_TOKEN` e (opcional, para encerrar o loading de botões em `<100ms`) `wrangler secret put TELEGRAM_BOT_TOKEN`;
+   - Crie a variável `USE_TELEGRAM_WEBHOOK=true` em **Settings → Secrets and variables → Actions → Variables**.
 
-## Rodando localmente & Testes
+---
+
+## Personalizando a voz da Sora (sem subir pro Git)
+
+O repositório já vem com um prompt padrão pronto pra uso em [`src/ai.py`](src/ai.py) (`DEFAULT_SORA_SYSTEM_PROMPT`). Se você quiser dar um tom de voz próprio pra sua Sora **mantendo o prompt privado**:
+
+- **No GitHub Actions:** crie o Secret `SORA_CUSTOM_PROMPT` com as instruções da sua persona.
+- **Localmente:** crie o arquivo `config/persona_local.txt` (já listado no `.gitignore`) ou defina `SORA_CUSTOM_PROMPT` no seu `.env`.
+
+A prioridade de carregamento é: `SORA_CUSTOM_PROMPT` (env/secret) → `config/persona_local.txt` → `DEFAULT_SORA_SYSTEM_PROMPT`.
+
+---
+
+## Rodando localmente & Modo Terminal Interativo
+
+Você pode conversar com a Sora e testar todos os comandos (`/mood`, `/album`, `/estante`, `/selcas`, `/calendario`, `/coluna`, etc.) direto no terminal, sem precisar configurar Telegram:
 
 ```bash
 python -m venv .venv
 source .venv/bin/activate  # no Windows: .venv\Scripts\activate
 pip install -r requirements.txt
+
+# Rodar a bateria completa de testes (25 suítes, 100% offline)
 python tests/test_logic.py
+
+# Conversar com a Sora no terminal (Windows PowerShell: $env:GEMINI_API_KEY="sua-chave")
+GEMINI_API_KEY="sua-chave" python src/cli_chat.py
 ```
 
 Para testar o envio imediato de uma edição acumulada localmente:
@@ -72,6 +117,8 @@ Para testar o envio imediato de uma edição acumulada localmente:
 FORCE_SEND_EDITION=1 python src/main.py
 ```
 
-## Onde ficam seus dados
+---
 
-`config/groups_bot.yaml` (favoritos e silenciados adicionados via Telegram) e `state/seen.json` (histórico, fila da próxima edição e cache) ficam fora do git, preservados no cache privado do GitHub Actions com grupo de concorrência unificado (`sora-state`) entre os workflows.
+## Onde ficam seus dados privados
+
+`config/groups_bot.yaml` (favoritos e silenciados via Telegram), `config/persona_local.txt` (seu prompt local) e `state/seen.json` (histórico, perfil de gosto, estante de álbuns, calendário e fila da próxima edição) ficam **fora do Git** (`.gitignore`), preservados no cache privado do GitHub Actions com grupo de concorrência unificado (`sora-state`) entre os workflows.
