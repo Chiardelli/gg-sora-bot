@@ -77,10 +77,17 @@ O projeto roda **100% grátis** no GitHub Actions (sem precisar de servidor pró
    - `YOUTUBE_API_KEY` — chave da YouTube Data API v3 *(opcional, para monitorar canais dos favoritos)*
    - `SORA_CUSTOM_PROMPT` — persona/tom de voz customizado da Sora *(opcional — veja abaixo)*
 5. Ajuste preferências opcionais em [`config/groups.yaml`](config/groups.yaml) (`edition_hours`, `include_female_soloists`, `selcas_enabled`, `calendar_reminders_enabled`, `muted_groups`, etc.).
-6. *(Opcional — comandos instantâneos)* Para responder mensagens e botões em segundos em vez de esperar o cron horário, faça deploy do relay em [`cloudflare-worker/`](cloudflare-worker/):
-   - Troque `GITHUB_REPO` em [`cloudflare-worker/wrangler.toml`](cloudflare-worker/wrangler.toml) pelo seu `usuario/repositorio`;
-   - Configure os segredos no Worker com `wrangler secret put TELEGRAM_WEBHOOK_SECRET`, `wrangler secret put GITHUB_TOKEN` e (opcional, para encerrar o loading de botões em `<100ms`) `wrangler secret put TELEGRAM_BOT_TOKEN`;
-   - Crie a variável `USE_TELEGRAM_WEBHOOK=true` em **Settings → Secrets and variables → Actions → Variables**.
+6. *(Opcional — respostas rápidas em ~2–4s no Telegram)* Por padrão o chat via GitHub Actions leva ~20–30s por causa do *cold start* da VM. Para respostas em **~2–4 segundos** usando 100% do mesmo código Python:
+   - Suba o [`Dockerfile`](Dockerfile) (que roda [`src/webhook_server.py`](src/webhook_server.py)) no **Google Cloud Run**, **Fly.io**, **Railway** ou **Render**, configurando as mesmas variáveis de ambiente + `TELEGRAM_WEBHOOK_SECRET`;
+   - *(Opcional)* Crie um **GitHub Gist privado** com um arquivo `seen.json` (`{}`) e adicione `STATE_GIST_ID` + `STATE_GIST_TOKEN` (PAT com escopo `gist`) tanto no servidor quanto nos Secrets do GitHub Actions — assim o chat rápido e as edições das 12h/20h compartilham a mesma memória, estante e calendário;
+   - Aponte o webhook do Telegram direto para a URL do servidor:
+     ```bash
+     curl -X POST "https://api.telegram.org/bot<SEU_TOKEN>/setWebhook" \
+       -H "Content-Type: application/json" \
+       -d '{"url":"https://<SEU_SERVICO>/webhook","secret_token":"<SEU_WEBHOOK_SECRET>"}'
+     ```
+   - Defina a variável `USE_TELEGRAM_WEBHOOK=true` em **Settings → Secrets and variables → Actions → Variables** (assim o cron horário não disputa `getUpdates` com o webhook).
+   - *(Alternativa sem container)* Também continua disponível o relay via Cloudflare Worker em [`cloudflare-worker/`](cloudflare-worker/).
 
 ---
 

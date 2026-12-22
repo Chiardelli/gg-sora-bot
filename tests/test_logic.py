@@ -1618,6 +1618,139 @@ def test_selcas_calendar_shelf_feedback_and_photo_upload():
     print("selcas (YYMMDD + i.redd.it + bytes upload) + comeback calendar + album shelf + feedback + custom prompt OK")
 
 
+def test_webhook_server_gist_sync_and_503_failfast():
+    """Valida servidor HTTP rápido (`webhook_server.py`), fail-fast em 503 do
+    Gemini e sincronização opcional de estado via GitHub Gist."""
+    import http.client
+    import threading
+    import state as state_mod
+    import webhook_server
+
+    # 1) verify_webhook_secret (fail-closed quando configurado)
+    assert webhook_server.verify_webhook_secret("abc", expected_secret="abc") is True
+    assert webhook_server.verify_webhook_secret("wrong", expected_secret="abc") is False
+    assert webhook_server.verify_webhook_secret("", expected_secret="abc") is False
+    assert webhook_server.verify_webhook_secret("", expected_secret="") is True
+
+    # 2) handle_telegram_update: mensagem + typing + callback_query + ignora outro chat
+    sent_msgs = []
+    actions = []
+    cb_acks = []
+    saved_states = []
+
+    with patch.dict(os.environ, {"TELEGRAM_CHAT_ID": "12345"}), \
+         patch.object(webhook_server, "load_state", return_value={}), \
+         patch.object(webhook_server, "save_state", side_effect=lambda s: saved_states.append(dict(s))), \
+         patch.object(webhook_server, "send_chat_action", side_effect=lambda a="typing": actions.append(a)), \
+         patch.object(webhook_server, "answer_callback_query", side_effect=lambda cid: cb_acks.append(cid)), \
+         patch.object(webhook_server, "_send_reply", side_effect=lambda r, m: sent_msgs.append((r, m))), \
+         patch.object(webhook_server, "_dispatch_command_with_markup", return_value=("Oi!", None)), \
+         patch.object(webhook_server, "handle_callback_query", return_value=("Playlist!", None)):
+        # outro chat -> ignorado
+        assert webhook_server.handle_telegram_update({"message": {"chat": {"id": 999}, "text": "oi"}}) is False
+        assert not sent_msgs
+
+        # chat correto -> typing + reply
+        assert webhook_server.handle_telegram_update({"message": {"chat": {"id": 12345}, "text": "/help"}}) is True
+        assert actions[-1] == "typing" and sent_msgs[-1][0] == "Oi!"
+
+        # callback_query -> answerCallbackQuery + typing + reply
+        assert webhook_server.handle_telegram_update({
+            "callback_query": {"id": "cb1", "data": "mood:energia", "message": {"chat": {"id": 12345}}}
+        }) is True
+        assert cb_acks == ["cb1"] and len(actions) == 2 and sent_msgs[-1][0] == "Playlist!"
+
+    # 3) HTTP server real em porta efêmera (GET /health, POST /webhook 401 vs 200)
+    srv = webhook_server.ThreadingHTTPServer(("127.0.0.1", 0), webhook_server.SoraWebhookHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        with patch.dict(os.environ, {"TELEGRAM_WEBHOOK_SECRET": "segredo-top", "TELEGRAM_CHAT_ID": "12345"}), \
+             patch.object(webhook_server, "handle_telegram_update", return_value=True) as mock_h:
+            # GET /health -> 200
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+            conn.request("GET", "/health")
+            resp = conn.getresponse()
+            assert resp.status == 200
+            assert json.loads(resp.read().decode())["status"] == "ok"
+            conn.close()
+
+            # POST /webhook sem secret -> 401
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+            conn.request(
+                "POST",
+                "/webhook",
+                body=b'{"message":{"chat":{"id":12345},"text":"oi"}}',
+                headers={"Content-Type": "application/json"},
+            )
+            resp = conn.getresponse()
+            resp.read()
+            assert resp.status == 401
+            conn.close()
+
+            # POST /webhook com secret válido -> 200
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+            conn.request(
+                "POST",
+                "/webhook",
+                body=b'{"message":{"chat":{"id":12345},"text":"oi"}}',
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Telegram-Bot-Api-Secret-Token": "segredo-top",
+                },
+            )
+            resp = conn.getresponse()
+            assert resp.status == 200
+            assert json.loads(resp.read().decode())["ok"] is True
+            assert mock_h.call_count == 1
+            conn.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # 4) Fail-fast em 503 no Gemini: pula imediatamente pro próximo modelo (sem 2x retry no 1º modelo!)
+    ai.reset_circuit_breaker()
+    called_urls = []
+
+    def fake_503_then_ok(url, **kwargs):
+        called_urls.append(url)
+        r = MagicMock()
+        if len(called_urls) == 1:
+            r.status_code = 503
+            r.raise_for_status.side_effect = requests.exceptions.HTTPError(response=r)
+            return r
+        r.status_code = 200
+        r.raise_for_status.return_value = None
+        r.json.return_value = {"candidates": [{"content": {"parts": [{"text": "Resposta rápida!"}]}}]}
+        return r
+
+    fake_sess = MagicMock()
+    fake_sess.post.side_effect = fake_503_then_ok
+    with patch.dict(os.environ, {"GEMINI_API_KEY": "fake"}), \
+         patch.object(ai, "get_http_session", return_value=fake_sess):
+        out = ai.generate_text("oi")
+        assert out == "Resposta rápida!"
+        assert len(called_urls) == 2
+        assert called_urls[0] != called_urls[1]  # trocou de modelo imediatamente no 1º 503!
+
+    # 5) Gist sync opcional no state.py
+    gist_sess = MagicMock()
+    get_resp = MagicMock(status_code=200)
+    get_resp.json.return_value = {"files": {"seen.json": {"content": '{"from_gist": true}'}}}
+    patch_resp = MagicMock(status_code=200)
+    gist_sess.get.return_value = get_resp
+    gist_sess.patch.return_value = patch_resp
+    with patch.dict(os.environ, {"STATE_GIST_ID": "abc123", "STATE_GIST_TOKEN": "ghp_fake"}), \
+         patch.object(state_mod, "get_http_session", return_value=gist_sess):
+        loaded = state_mod._load_from_gist("abc123", "ghp_fake")
+        assert loaded == {"from_gist": True}
+        assert state_mod._save_to_gist({"ok": 1}, "abc123", "ghp_fake") is True
+        assert gist_sess.patch.call_count == 1
+
+    print("webhook server (HTTP + 401/200 + typing) + 503 fail-fast + Gist state sync OK")
+
+
 def run_all():
     with tempfile.TemporaryDirectory() as tmp_path:
         test_state_roundtrip(tmp_path)
@@ -1645,6 +1778,7 @@ def run_all():
         test_sora_agent_tool_calling_and_autonomous_actions()
         test_mega_regression_battery(tmp_path)
         test_selcas_calendar_shelf_feedback_and_photo_upload()
+        test_webhook_server_gist_sync_and_503_failfast()
     print("\nTODOS OS TESTES PASSARAM")
 
 

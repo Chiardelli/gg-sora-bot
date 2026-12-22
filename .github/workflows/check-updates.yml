@@ -59,6 +59,8 @@ jobs:
           YOUTUBE_API_KEY: ${{ secrets.YOUTUBE_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           SORA_CUSTOM_PROMPT: ${{ secrets.SORA_CUSTOM_PROMPT }}
+          STATE_GIST_ID: ${{ secrets.STATE_GIST_ID }}
+          STATE_GIST_TOKEN: ${{ secrets.STATE_GIST_TOKEN }}
           FORCE_SEND_EDITION: ${{ inputs.force_edition || 'false' }}
           USE_TELEGRAM_WEBHOOK: ${{ vars.USE_TELEGRAM_WEBHOOK || 'false' }}
         run: python src/main.py

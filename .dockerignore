@@ -1,0 +1,14 @@
+.git/
+.github/
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.env
+config/groups_bot.yaml
+config/persona_local.txt
+state/
+cloudflare-worker/
+tests/
+*.md

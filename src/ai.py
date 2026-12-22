@@ -53,6 +53,7 @@ _LOCAL_PERSONA_PATH = os.path.join(
     "config",
     "persona_local.txt",
 )
+_LAST_LOGGED_PERSONA_SOURCE = None
 
 
 def get_system_prompt():
@@ -61,18 +62,30 @@ def get_system_prompt():
     2. Arquivo local `config/persona_local.txt` (ignorado pelo Git);
     3. `DEFAULT_SORA_SYSTEM_PROMPT` (padrão público do repositório).
     """
+    global _LAST_LOGGED_PERSONA_SOURCE
     custom_env = (os.getenv("SORA_CUSTOM_PROMPT") or "").strip()
     if custom_env:
-        return custom_env
-    try:
-        if os.path.isfile(_LOCAL_PERSONA_PATH):
-            with open(_LOCAL_PERSONA_PATH, "r", encoding="utf-8") as f:
-                custom_file = f.read().strip()
-            if custom_file:
-                return custom_file
-    except OSError:
-        pass
-    return DEFAULT_SORA_SYSTEM_PROMPT
+        source = "SORA_CUSTOM_PROMPT (secret/env)"
+        prompt = custom_env
+    else:
+        custom_file = ""
+        try:
+            if os.path.isfile(_LOCAL_PERSONA_PATH):
+                with open(_LOCAL_PERSONA_PATH, "r", encoding="utf-8") as f:
+                    custom_file = f.read().strip()
+        except OSError:
+            pass
+        if custom_file:
+            source = "config/persona_local.txt"
+            prompt = custom_file
+        else:
+            source = "DEFAULT_SORA_SYSTEM_PROMPT"
+            prompt = DEFAULT_SORA_SYSTEM_PROMPT
+
+    if _LAST_LOGGED_PERSONA_SOURCE != source:
+        _LAST_LOGGED_PERSONA_SOURCE = source
+        print(f"[ai] persona: {source}")
+    return prompt
 
 
 SORA_SYSTEM_PROMPT = get_system_prompt()
@@ -225,6 +238,9 @@ def generate_text(
                         break
                 if status in (429, 500, 502, 503, 504):
                     should_fallback = True
+                    # 503 = modelo congestionado: pula imediatamente pro próximo modelo sem esperar retry
+                    if status == 503 and model != models_to_try[-1]:
+                        break
                     if status == 429 and exc.response is not None:
                         retry_after = exc.response.headers.get("Retry-After")
                         if retry_after and retry_after.isdigit():

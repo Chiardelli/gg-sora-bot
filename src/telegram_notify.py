@@ -160,6 +160,24 @@ def send_telegram_message(
     return ok
 
 
+def send_chat_action(action="typing"):
+    """Envia indicador visual de 'digitando...' no Telegram (best-effort, <150ms)."""
+    token = os.environ.get("TELEGRAM_BOT_TOKEN")
+    chat_id = os.environ.get("TELEGRAM_CHAT_ID")
+    if not token or not chat_id:
+        return False
+    url = f"{TELEGRAM_API_BASE}/bot{token}/sendChatAction"
+    try:
+        resp = get_http_session().post(
+            url,
+            json={"chat_id": chat_id, "action": action},
+            timeout=(3, 5),
+        )
+        return resp.status_code == 200
+    except Exception:
+        return False
+
+
 def send_telegram_photo(photo_url, caption, parse_mode="HTML", reply_markup=None, upload_bytes_fallback=True):
     """Envia uma foto com legenda curta (ex: capa do álbum, thumbnail de MV ou
     selca do Reddit). Se o Telegram recusar a URL externa (comum em i.redd.it),

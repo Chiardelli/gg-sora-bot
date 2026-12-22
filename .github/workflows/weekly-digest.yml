@@ -46,6 +46,8 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           SORA_CUSTOM_PROMPT: ${{ secrets.SORA_CUSTOM_PROMPT }}
+          STATE_GIST_ID: ${{ secrets.STATE_GIST_ID }}
+          STATE_GIST_TOKEN: ${{ secrets.STATE_GIST_TOKEN }}
         run: python src/weekly_digest.py
 
       - name: Salvar dados privados atualizados no cache
