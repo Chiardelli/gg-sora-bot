@@ -24,21 +24,33 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from ai import compose_daily_edition
+from ai import (
+    compose_daily_edition,
+    generate_idol_curiosity,
+    generate_kpop_column,
+    generate_spotlight_track_pill,
+    is_enabled as ai_is_enabled,
+)
+from comeback_calendar import extract_and_update_calendar, get_eve_reminders
 from config import build_muted_set, is_group_muted, load_all_config
+from gg_filter import should_reject_item
 from models import UpdateItem, normalize_group_name
 from security import safe_error_summary
 from sources.google_news import check_google_news
 from sources.itunes import check_itunes
 from sources.kpop_radar import check_kpop_radar
 from sources.melon import check_melon
+from sources.sns_selcas import fetch_fresh_selcas
 from sources.youtube import check_youtube
 from state import load_state, save_state
 from telegram_commands import process_telegram_commands
 from telegram_notify import (
     build_message_batches,
+    edition_action_keyboard,
+    editorial_action_keyboard,
     format_edition_fallback,
     format_instant_alert,
+    mood_selector_keyboard,
     send_telegram_message,
     send_telegram_photo,
 )
@@ -171,6 +183,9 @@ def _dedup_items(items, muted_groups=None):
     for item in items:
         if item.group and is_group_muted(item.group, muted_set):
             continue
+        # rede de segurança final: nunca deixa boy group ou fofoca tosca entrar na fila/edição
+        if should_reject_item(item.group, item.title, item.summary, allow_if_favorite=item.is_favorite):
+            continue
 
         norm_g = normalize_group_name(item.group)
         merged_idx = None
@@ -273,38 +288,136 @@ def send_pending_edition(state, period="noite", date_label="", slot_key=None, mu
         state["pending_edition"] = []
         return False
 
-    # favoritos primeiro; dentro de cada grupo, MVs/comebacks/debuts antes de Shorts
+    # favoritos primeiro; dentro de cada grupo, MVs/comebacks/debuts/buzz antes de Shorts
     kind_order = {
         "mv": 0,
         "release": 1,
         "comeback": 2,
         "debut": 3,
-        "teaser": 4,
-        "chart": 5,
-        "news": 6,
-        "video": 7,
-        "short": 8,
+        "buzz": 4,
+        "teaser": 5,
+        "chart": 6,
+        "news": 7,
+        "video": 8,
+        "short": 9,
     }
     items.sort(key=lambda it: (0 if it.is_favorite else 1, kind_order.get(it.kind, 9), -it.published_ts))
 
-    edition_html = compose_daily_edition(items, period=period, date_label=date_label)
-    if not edition_html:
-        edition_html = format_edition_fallback(items, period=period, date_label=date_label)
+    max_items = 5 if period == "almoco" else 4
+    selected_items = items[:max_items]
 
+    edition_html = compose_daily_edition(selected_items, period=period, date_label=date_label, max_items=max_items)
+    if not edition_html:
+        edition_html = format_edition_fallback(selected_items, period=period, date_label=date_label, max_items=max_items)
+
+    markup = edition_action_keyboard()
     batches = build_message_batches([edition_html])
     all_ok = True
-    for batch in batches:
-        if not send_telegram_message(batch, parse_mode="HTML", disable_web_page_preview=True):
+    for idx, batch in enumerate(batches):
+        if not send_telegram_message(
+            batch,
+            parse_mode="HTML",
+            disable_web_page_preview=True,
+            reply_markup=markup if idx == len(batches) - 1 else None,
+        ):
             all_ok = False
 
     if all_ok:
-        _log_activity_items(state, items)
-        _increment_weekly_counts(state, items)
+        _log_activity_items(state, selected_items)
+        _increment_weekly_counts(state, selected_items)
         state["pending_edition"] = []
         if slot_key:
             state["last_edition_slot"] = slot_key
 
     return all_ok
+
+
+def _maybe_send_evening_editorial(state, settings, groups, muted_groups, now_local):
+    """Na Edição da Noite (1x por dia), envia uma pílula editorial gostosa de
+    ler — alternando entre 3 formatos:
+    - mini-coluna estilo @kpoppersensato (dia % 3 == 0);
+    - curiosidade real de integrantes/bastidores (dia % 3 == 1);
+    - Raio-X de uma faixa/b-side icônica: produção, instrumental e letra (dia % 3 == 2)."""
+    if not settings.get("evening_editorial_enabled", True) or not ai_is_enabled():
+        return False
+
+    today_iso = now_local.strftime("%Y-%m-%d")
+    if state.get("last_editorial_date") == today_iso:
+        return False
+
+    fav_names = [g.get("name") for g in (groups or []) if g.get("name") and not g.get("paused")]
+    recent_topics = state.get("recent_editorial_topics") or []
+
+    slot_mod = now_local.day % 3
+    if slot_mod == 0:
+        text = generate_kpop_column(
+            favorite_groups=fav_names,
+            muted_groups=muted_groups,
+            recent_topics=recent_topics,
+        )
+    elif slot_mod == 1:
+        text = generate_idol_curiosity(
+            favorite_groups=fav_names,
+            muted_groups=muted_groups,
+            recent_topics=recent_topics,
+        )
+    else:
+        text = generate_spotlight_track_pill(
+            favorite_groups=fav_names,
+            muted_groups=muted_groups,
+            recent_topics=recent_topics,
+        )
+
+    if not text:
+        return False
+
+    sent = send_telegram_message(
+        text,
+        parse_mode="HTML",
+        disable_web_page_preview=True,
+        reply_markup=editorial_action_keyboard(),
+    )
+    if sent:
+        state["last_editorial_date"] = today_iso
+        first_line = text.split("\n", 1)[0].strip()[:120]
+        if first_line:
+            topics = state.setdefault("recent_editorial_topics", [])
+            topics.append(first_line)
+            state["recent_editorial_topics"] = topics[-16:]
+    return sent
+
+
+def _maybe_send_weekly_mood_checkin(state, settings, now_local):
+    """1x por semana (padrão: sexta-feira a partir das 17h BRT), pergunta o
+    mood da usuária com botões clicáveis pra montar a seleção musical da semana."""
+    if not settings.get("weekly_mood_checkin_enabled", True):
+        return False
+
+    target_weekday = int(settings.get("mood_checkin_weekday", 4))  # 0=seg ... 4=sex
+    target_hour = int(settings.get("mood_checkin_hour", 17))
+    if now_local.weekday() != target_weekday or now_local.hour < target_hour:
+        return False
+
+    iso_year, iso_week, _ = now_local.isocalendar()
+    week_key = f"{iso_year}-W{iso_week:02d}"
+    if state.get("last_mood_checkin_week") == week_key:
+        return False
+
+    msg = (
+        "🎧 <b>Ei! Chegou a hora da sua seleção musical da semana</b> 🌸\n\n"
+        "Como tá o seu humor hoje? Escolhe um mood aqui embaixo que eu separo "
+        "faixas incríveis de <b>girl groups</b> pra você — ou clica em "
+        "<i>Descrever minha vibe</i> pra me contar exatamente o estilo de playlist que você quer!"
+    )
+    sent = send_telegram_message(
+        msg,
+        parse_mode="HTML",
+        disable_web_page_preview=True,
+        reply_markup=mood_selector_keyboard(),
+    )
+    if sent:
+        state["last_mood_checkin_week"] = week_key
+    return sent
 
 
 def _record_source_result(health, alerts, health_key, friendly_label, exc=None):
@@ -371,6 +484,14 @@ def main(now_dt=None):
 
     collected = _dedup_items(collected, muted_groups=muted_set)
 
+    now_local = now_dt if now_dt is not None else _get_local_now(settings.get("timezone", "America/Sao_Paulo"))
+    # alimenta automaticamente a agenda de comebacks/debuts futuros com datas extraídas das novidades
+    if settings.get("calendar_reminders_enabled", True) and collected:
+        try:
+            extract_and_update_calendar(collected, state, muted_groups=muted_groups, now_local=now_local)
+        except Exception as exc:
+            print(f"[main] aviso ao atualizar agenda de comebacks: {safe_error_summary(exc)}")
+
     instant_enabled = bool(settings.get("instant_mv_and_releases", True))
     urgent_items = [it for it in collected if instant_enabled and it.urgent]
     regular_items = [it for it in collected if not (instant_enabled and it.urgent)]
@@ -400,9 +521,11 @@ def main(now_dt=None):
 
     # 5) Verifica se chegou a hora da Edição do Almoço ou da Noite (ou envio forçado)
     force_edition = os.environ.get("FORCE_SEND_EDITION", "").strip().lower() in ("1", "true", "yes")
-    slot = _determine_edition_slot(settings, state, now_dt=now_dt)
+    slot = _determine_edition_slot(settings, state, now_dt=now_local)
 
     edition_sent = False
+    editorial_sent = False
+    selcas_sent = 0
     if slot:
         slot_key, period_name, date_label = slot
         edition_sent = send_pending_edition(
@@ -412,8 +535,36 @@ def main(now_dt=None):
             slot_key=slot_key,
             muted_groups=muted_set,
         )
+        if period_name == "noite":
+            editorial_sent = _maybe_send_evening_editorial(state, settings, groups, muted_groups, now_local)
+            # lembrete na véspera de comebacks/debuts agendados pra amanhã
+            if settings.get("calendar_reminders_enabled", True):
+                reminder_html = get_eve_reminders(state, muted_groups=muted_groups, now_local=now_local)
+                if reminder_html:
+                    send_telegram_message(reminder_html, parse_mode="HTML", disable_web_page_preview=True)
+            # até 2 selcas novas / traduções de Bubble com foto direta no Telegram!
+            if settings.get("selcas_enabled", True):
+                try:
+                    selcas = fetch_fresh_selcas(
+                        state=state,
+                        favorite_groups=groups,
+                        muted_groups=muted_groups,
+                        max_items=2,
+                        mark_seen=True,
+                        today_date=now_local.date(),
+                    )
+                    for sc in selcas:
+                        if sc.get("image_url"):
+                            if send_telegram_photo(sc["image_url"], sc["caption"], parse_mode="HTML"):
+                                selcas_sent += 1
+                        else:
+                            if send_telegram_message(sc["caption"], parse_mode="HTML", disable_web_page_preview=True):
+                                selcas_sent += 1
+                except Exception as exc:
+                    print(f"[main] aviso ao buscar selcas/Bubble: {safe_error_summary(exc)}")
+            if not edition_sent and (editorial_sent or selcas_sent > 0):
+                state["last_edition_slot"] = slot_key
     elif force_edition and state.get("pending_edition"):
-        now_local = now_dt if now_dt is not None else _get_local_now(settings.get("timezone", "America/Sao_Paulo"))
         period_name = "almoco" if now_local.hour < 17 else "noite"
         edition_sent = send_pending_edition(
             state,
@@ -422,11 +573,15 @@ def main(now_dt=None):
             muted_groups=muted_set,
         )
 
+    # 6) Check-in semanal de mood pra seleção musical (padrão: sexta às 17h BRT)
+    mood_sent = _maybe_send_weekly_mood_checkin(state, settings, now_local)
+
     elapsed = time.perf_counter() - t_start
     print(
         f"{len(urgent_items)} plantão(ões), {len(regular_items)} item(ns) enfileirado(s) "
         f"(fila atual: {len(state.get('pending_edition', []))}), "
-        f"edição enviada: {edition_sent}, {len(alerts)} alerta(s), duração: {elapsed:.2f}s."
+        f"edição: {edition_sent}, pílula: {editorial_sent}, mood: {mood_sent}, "
+        f"{len(alerts)} alerta(s), duração: {elapsed:.2f}s."
     )
 
     for batch in build_message_batches(alerts):

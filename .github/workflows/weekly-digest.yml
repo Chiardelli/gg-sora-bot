@@ -45,6 +45,7 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          SORA_CUSTOM_PROMPT: ${{ secrets.SORA_CUSTOM_PROMPT }}
         run: python src/weekly_digest.py
 
       - name: Salvar dados privados atualizados no cache

@@ -11,10 +11,16 @@ BOT_GROUPS_PATH = "config/groups_bot.yaml"
 
 DEFAULT_SETTINGS = {
     "radar_enabled": True,
-    "include_female_soloists": True,
+    "include_female_soloists": True,  # girl groups + solistas femininas (IU, Sunmi, Taeyeon, etc.)
     "timezone": "America/Sao_Paulo",
     "edition_hours": [12, 20],  # almoço (12h) e noite (20h) BRT
     "instant_mv_and_releases": True,
+    "evening_editorial_enabled": True,  # curiosidade / mini-coluna / raio-x de faixa à noite
+    "selcas_enabled": True,  # selcas novas + traduções de Bubble/Weverse com foto direta à noite
+    "calendar_reminders_enabled": True,  # agenda automática de comebacks/debuts + lembrete na véspera
+    "weekly_mood_checkin_enabled": True,  # pergunta seu mood toda sexta às 17h BRT
+    "mood_checkin_weekday": 4,  # 0=seg ... 4=sexta
+    "mood_checkin_hour": 17,
 }
 
 

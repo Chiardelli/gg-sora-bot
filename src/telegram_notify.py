@@ -13,6 +13,7 @@ from urllib.parse import quote_plus
 import requests
 
 from security import (
+    fetch_bounded_bytes,
     get_http_session,
     is_safe_http_url,
     redact_secrets,
@@ -159,9 +160,11 @@ def send_telegram_message(
     return ok
 
 
-def send_telegram_photo(photo_url, caption, parse_mode="HTML", reply_markup=None):
-    """Envia uma foto com legenda curta (ex: capa do álbum ou thumbnail de MV).
-    Rejeita URLs fora de HTTP(S) público e cai graciosamente pra texto se falhar."""
+def send_telegram_photo(photo_url, caption, parse_mode="HTML", reply_markup=None, upload_bytes_fallback=True):
+    """Envia uma foto com legenda curta (ex: capa do álbum, thumbnail de MV ou
+    selca do Reddit). Se o Telegram recusar a URL externa (comum em i.redd.it),
+    baixa os bytes da imagem (máx 5 MB) e envia diretamente via multipart/form-data
+    pra foto abrir direto no chat sem link externo!"""
     if not is_safe_http_url(photo_url) or len(caption) > TELEGRAM_CAPTION_LIMIT:
         return send_telegram_message(
             caption,
@@ -193,9 +196,39 @@ def send_telegram_photo(photo_url, caption, parse_mode="HTML", reply_markup=None
         if resp.status_code == 200:
             time.sleep(0.4)
             return True
-        print(f"[telegram] sendPhoto falhou ({resp.status_code}), caindo pra texto: {redact_secrets(resp.text)}")
+        print(f"[telegram] sendPhoto por URL falhou ({resp.status_code}): {redact_secrets(resp.text)}")
     except Exception as exc:
-        print(f"[telegram] exceção em sendPhoto, caindo pra texto: {safe_error_summary(exc)}")
+        print(f"[telegram] exceção em sendPhoto por URL: {safe_error_summary(exc)}")
+
+    # fallback: baixa a imagem e faz upload direto dos bytes pro Telegram (funciona mesmo pra i.redd.it!)
+    if upload_bytes_fallback:
+        try:
+            img_bytes = fetch_bounded_bytes(
+                photo_url,
+                headers={"User-Agent": "Mozilla/5.0 (compatible; SoraKpopBot/3.0)"},
+                timeout=(5, 12),
+                max_bytes=5 * 1024 * 1024,
+            )
+            if img_bytes:
+                form_data = {"chat_id": chat_id, "caption": caption}
+                if parse_mode:
+                    form_data["parse_mode"] = parse_mode
+                if reply_markup:
+                    import json as _json
+
+                    form_data["reply_markup"] = _json.dumps(reply_markup)
+                up_resp = get_http_session().post(
+                    url,
+                    data=form_data,
+                    files={"photo": ("image.jpg", img_bytes, "image/jpeg")},
+                    timeout=(5, 20),
+                )
+                if up_resp.status_code == 200:
+                    time.sleep(0.4)
+                    return True
+                print(f"[telegram] sendPhoto upload falhou ({up_resp.status_code}): {redact_secrets(up_resp.text)}")
+        except Exception as exc:
+            print(f"[telegram] exceção em sendPhoto upload: {safe_error_summary(exc)}")
 
     return send_telegram_message(
         caption,
@@ -290,15 +323,128 @@ def _render_item_line(item):
     return f"• {group_prefix}{text}{dur_part}"
 
 
-def format_edition_fallback(items, period="noite", date_label=""):
-    """Renderiza uma Edição Diária limpa em HTML mesmo sem IA (ou se a IA falhar)."""
+def answer_callback_query(callback_query_id, text=None):
+    """Confirma o clique em botão inline pro Telegram (remove o ícone de loading)."""
+    token = os.environ.get("TELEGRAM_BOT_TOKEN")
+    if not token or not callback_query_id:
+        return True
+    url = f"{TELEGRAM_API_BASE}/bot{token}/answerCallbackQuery"
+    payload = {"callback_query_id": callback_query_id}
+    if text:
+        payload["text"] = text[:180]
+    try:
+        resp = get_http_session().post(url, json=payload, timeout=(5, 10))
+        return resp.status_code == 200
+    except Exception as exc:
+        print(f"[telegram] erro em answerCallbackQuery: {safe_error_summary(exc)}")
+        return False
+
+
+def edition_action_keyboard():
+    """Botões interativos exibidos abaixo das Edições Diárias."""
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "🎧 Playlist pro meu mood", "callback_data": "action:mood"},
+                {"text": "🎙️ Coluna da Sora", "callback_data": "action:coluna"},
+            ],
+            [
+                {"text": "✨ Curiosidade GG", "callback_data": "action:curiosidade"},
+                {"text": "🔥 Em alta agora", "callback_data": "action:buzz"},
+            ],
+        ]
+    }
+
+
+def editorial_action_keyboard():
+    """Botões interativos abaixo de colunas/curiosidades/playlists/raio-x."""
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "❤️ Amei", "callback_data": "feedback:like"},
+                {"text": "👎 Não é minha vibe", "callback_data": "feedback:dislike"},
+            ],
+            [
+                {"text": "💿 Raio-X de álbum", "callback_data": "action:album"},
+                {"text": "🎧 Montar playlist", "callback_data": "action:mood"},
+            ],
+            [
+                {"text": "🎙️ Outra coluna", "callback_data": "action:coluna"},
+                {"text": "📸 Selcas novas", "callback_data": "action:selcas"},
+            ],
+        ]
+    }
+
+
+def shelf_keyboard(shelf_entries):
+    """Botões pra retomar qualquer álbum da Estante exatamente de onde parou."""
+    rows = []
+    for idx, entry in enumerate((shelf_entries or [])[:6]):
+        alb = str(entry.get("album") or "")[:30]
+        trk = int(entry.get("last_track") or 1)
+        rows.append([{"text": f"▶️ {alb} (Faixa {trk + 1})", "callback_data": f"shelf:resume:{idx}"}])
+    rows.append([{"text": "💿 Explorar álbum novo", "callback_data": "action:album"}])
+    return {"inline_keyboard": rows}
+
+
+def album_session_keyboard():
+    """Botões de navegação faixa-a-faixa durante o Raio-X de Álbum (/album)."""
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "⏭️ Próxima faixa", "callback_data": "album:next"},
+                {"text": "🎹 Mais do instrumental", "callback_data": "album:instrumental"},
+            ],
+            [
+                {"text": "📖 Mais da letra", "callback_data": "album:lyrics"},
+                {"text": "💿 Trocar de álbum", "callback_data": "album:change"},
+            ],
+        ]
+    }
+
+
+def mood_selector_keyboard():
+    """Botões clicáveis de humor/mood para a seleção musical da semana."""
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "⚡ Energia / Treino", "callback_data": "mood:energia"},
+                {"text": "☁️ Calma / Aconchego", "callback_data": "mood:calma"},
+            ],
+            [
+                {"text": "💔 Melancólica / Chuva", "callback_data": "mood:melancolica"},
+                {"text": "🔥 Girl Crush", "callback_data": "mood:girlcrush"},
+            ],
+            [
+                {"text": "🌙 Madrugada / Synth", "callback_data": "mood:madrugada"},
+                {"text": "🖤 Sombria / Conceitual", "callback_data": "mood:sombria"},
+            ],
+            [
+                {"text": "🎀 Verão / Pop leve", "callback_data": "mood:verao"},
+                {"text": "✨ Nostálgica (2ª/3ª)", "callback_data": "mood:nostalgica"},
+            ],
+            [
+                {"text": "💎 Só B-sides joias", "callback_data": "mood:bsides"},
+                {"text": "☕ Estudo / Trabalho", "callback_data": "mood:estudo"},
+            ],
+            [
+                {"text": "🎨 Descrever minha vibe personalizada...", "callback_data": "mood:custom"},
+            ],
+        ]
+    }
+
+
+def format_edition_fallback(items, period="noite", date_label="", max_items=6):
+    """Renderiza uma Edição Diária enxuta em HTML mesmo sem IA (nunca despeja
+    blocão gigante — limita a `max_items` destaques)."""
+    selected = list(items)[:max_items]
     if period == "almoco":
         greeting = f"☀️ <b>Sora • Edição do Almoço</b>{f' ({esc(date_label)})' if date_label else ''}"
     else:
         greeting = f"🌙 <b>Sora • Edição da Noite</b>{f' ({esc(date_label)})' if date_label else ''}"
 
-    favorites = [it for it in items if it.is_favorite]
-    radar = [it for it in items if not it.is_favorite]
+    favorites = [it for it in selected if it.is_favorite]
+    radar = [it for it in selected if not it.is_favorite]
 
     sections = [greeting]
 

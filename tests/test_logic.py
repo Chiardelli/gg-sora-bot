@@ -30,13 +30,16 @@ import yaml
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+import agent  # noqa: E402
 import ai  # noqa: E402
+import comeback_calendar  # noqa: E402
 import config  # noqa: E402
+import gg_filter  # noqa: E402
 import main as main_mod  # noqa: E402
 from models import UpdateItem, normalize_group_name  # noqa: E402
 import process_webhook_update  # noqa: E402
 import security  # noqa: E402
-from sources import google_news, itunes, kpop_radar, melon, youtube  # noqa: E402
+from sources import google_news, itunes, kpop_radar, melon, sns_selcas, youtube  # noqa: E402
 from state import load_state, save_state  # noqa: E402
 import telegram_commands  # noqa: E402
 import telegram_notify  # noqa: E402
@@ -314,20 +317,19 @@ def test_kpop_radar_filters_boygroups_muted_and_promotes_favorites():
     feeds = [{"name": "Soompi", "source": "kpop_rss", "url": "https://soompi.com/feed", "max_entries": 10}]
     state = {}
 
-    # 1ª execução: baseline silenciosa
+    # 1ª execução: baseline silenciosa (Stray Kids já é descartado no pré-filtro determinístico -> 3 itens!)
     with patch.object(security.get_http_session(), "get", return_value=fake_resp):
         first = kpop_radar.check_kpop_radar(state, favorite_groups=[{"name": "IVE"}], muted_groups=["MutedGG"], feeds=feeds)
     assert first == []
-    assert len(state["radar_seen"]) == 4
+    assert len(state["radar_seen"]) == 3
 
     # 2ª execução com itens novos (limpa radar_seen pra simular novidades pós-baseline)
     state["radar_seen"] = {"old:1": time.time()}
     curated_response = [
-        {"index": 0, "keep": False, "group": "Stray Kids", "kind": "news", "urgent": False, "pt_summary": "", "duplicate_of": None},
-        {"index": 1, "keep": True, "group": "IVE", "kind": "mv", "urgent": True, "pt_summary": "Lançou o MV oficial de HEYA!", "duplicate_of": None},
-        {"index": 2, "keep": True, "group": "KiiiKiii", "kind": "debut", "urgent": False, "pt_summary": "Novo girl group da Starship anunciou data de debut.", "duplicate_of": None},
+        {"index": 0, "keep": True, "group": "IVE", "kind": "mv", "urgent": True, "pt_summary": "Lançou o MV oficial de HEYA!", "duplicate_of": None},
+        {"index": 1, "keep": True, "group": "KiiiKiii", "kind": "debut", "urgent": False, "pt_summary": "Novo girl group da Starship anunciou data de debut.", "duplicate_of": None},
         # mesmo que a IA marcasse keep=True pro silenciado, defesa em profundidade em Python bloqueia!
-        {"index": 3, "keep": True, "group": "MutedGG", "kind": "teaser", "urgent": False, "pt_summary": "Soltou teaser.", "duplicate_of": None},
+        {"index": 2, "keep": True, "group": "MutedGG", "kind": "teaser", "urgent": False, "pt_summary": "Soltou teaser.", "duplicate_of": None},
     ]
 
     with patch.dict(os.environ, {"GEMINI_API_KEY": "fake"}), \
@@ -668,20 +670,22 @@ def test_main_daily_edition_slots_and_instant_alerts(tmp_path):
 
     assert len(sent_texts) == 1  # ainda só a edição do almoço
 
-    # 20:05 BRT -> hora da Edição da Noite!
+    # 20:05 BRT de sexta-feira -> envia Edição da Noite + check-in semanal de mood!
     dt_20h = datetime(2026, 12, 11, 20, 5, tzinfo=BRT)
     with patch.object(main_mod, "load_state", side_effect=lambda: load_state(state_file)), \
          patch.object(main_mod, "save_state", side_effect=lambda s: save_state(s, state_file)), \
          patch.object(main_mod, "process_telegram_commands"), \
          patch.object(main_mod, "load_all_config", return_value=([], [], dict(config.DEFAULT_SETTINGS))), \
          patch.object(main_mod, "check_kpop_radar", return_value=[]), \
+         patch.object(main_mod, "fetch_fresh_selcas", return_value=[]), \
          patch.object(main_mod, "compose_daily_edition", return_value=None), \
          patch.object(main_mod, "send_telegram_message", side_effect=lambda t, **kw: sent_texts.append(t) or True):
         main_mod.main(now_dt=dt_20h)
 
-    assert len(sent_texts) == 2 and "Edição da Noite" in sent_texts[1]
-    assert "aespa" in sent_texts[1]
-    print("main Daily Edition (12h/20h BRT) + Instant MV alert OK")
+    # 20:05 BRT de sexta-feira -> envia Edição da Noite + check-in semanal de mood!
+    assert any("Edição da Noite" in t and "aespa" in t for t in sent_texts)
+    assert any("seleção musical da semana" in t for t in sent_texts)
+    print("main Daily Edition (12h/20h BRT) + Instant MV alert + Friday mood check-in OK")
 
 
 def test_main_source_health_alerts_after_3_failures(tmp_path):
@@ -749,11 +753,12 @@ def test_telegram_commands_mute_fav_edicao_and_free_chat(tmp_path):
         assert "Resumo teste" in r_ed
         assert st["pending_edition"] == []
 
-        # conversa livre (sem /ask!)
+        # conversa livre (sem /ask!) com memória multi-turn via Sora Agêntica
         with patch.dict(os.environ, {"GEMINI_API_KEY": "fake"}), \
-             patch.object(telegram_commands, "generate_text", return_value="A <b>IVE</b> anunciou mini-álbum!"):
+             patch.object(telegram_commands, "run_sora_agent", return_value="A <b>IVE</b> anunciou mini-álbum!"):
             r_chat = telegram_commands._dispatch_command("o que rolou com o IVE?", state=st, allow_free_chat=True)
         assert "IVE" in r_chat
+        assert len(st.get("chat_history") or []) == 2
 
     print("telegram commands (/mute, /unmute, /muted, /fav, /edicao, free chat) OK")
 
@@ -863,7 +868,7 @@ def test_security_redaction_url_validation_html_sanitizer_and_limits():
 
     st = {"activity_log": [{"ts": time.time(), "group": "IVE", "brief": "IVE anunciou álbum"}]}
     with patch.dict(os.environ, {"GEMINI_API_KEY": "fake"}), \
-         patch.object(telegram_commands, "generate_text", return_value="Resposta ok"):
+         patch.object(telegram_commands, "run_sora_agent", return_value="Resposta ok"):
         for _ in range(telegram_commands.FREE_CHAT_MAX_CALLS):
             r = telegram_commands._ask("oi?", state=st)
             assert r == "Resposta ok"
@@ -1028,9 +1033,10 @@ def test_end_to_end_ampersand_urls_legacy_state_and_late_mute(tmp_path):
          patch.object(main_mod, "process_telegram_commands"), \
          patch.object(main_mod, "load_all_config", return_value=([], ["GrupoSilenciadoDepois"], dict(config.DEFAULT_SETTINGS))), \
          patch.object(main_mod, "check_kpop_radar", return_value=[]), \
+         patch.object(main_mod, "fetch_fresh_selcas", return_value=[]), \
          patch.object(main_mod, "compose_daily_edition", return_value=None), \
          patch.object(main_mod, "send_telegram_message", side_effect=lambda t, **kw: sent_editions.append(t) or True):
-        main_mod.main(now_dt=datetime(2026, 12, 11, 20, 5, tzinfo=BRT))
+        main_mod.main(now_dt=datetime(2026, 12, 10, 20, 5, tzinfo=BRT))
 
     assert len(sent_editions) == 1
     assert "IVE novidades" in sent_editions[0]
@@ -1047,6 +1053,569 @@ def test_end_to_end_ampersand_urls_legacy_state_and_late_mute(tmp_path):
     assert len(sent_weekly) == 1 and "Resumo da Semana" in sent_weekly[0]
 
     print("end-to-end (ampersand URLs + legacy state migration + late /mute filter + weekly digest) OK")
+
+
+    # 2) Execução com 15 itens acumulados: limita a 5 no almoço (sem blocão!) + botões
+    big_queue = [
+        UpdateItem(
+            id=f"q{i}", group="IVE", source="kpop_rss", kind="news",
+            title=f"Notícia distinta {i}", url=f"https://soompi.com/q/{i}",
+            summary=f"Resumo interessante número {i}",
+        )
+        for i in range(15)
+    ]
+    fb_capped = telegram_notify.format_edition_fallback(big_queue, period="almoco", date_label="22/12", max_items=5)
+    assert fb_capped.count("\n• ") == 5
+
+
+def test_sora_v3_strict_gg_filter_mood_playlist_columns_and_callbacks(tmp_path):
+    # 1) Filtro rígido anti-boygroup e anti-fofoca-tosca (Stray Kids NUNCA mais!)
+    assert gg_filter.is_boy_group_name("Stray Kids")
+    assert gg_filter.is_boy_group_name("BTS")
+    assert gg_filter.is_boy_group_name("SEVENTEEN")
+    assert gg_filter.is_boy_group_name("NCT DREAM")
+    assert not gg_filter.is_boy_group_name("IVE")
+    assert not gg_filter.is_boy_group_name("KiiiKiii")
+
+    assert gg_filter.should_reject_item("", "Stray Kids announces stadium tour")
+    assert gg_filter.should_reject_item("Stray Kids", "New album out now")
+    assert gg_filter.should_reject_item("IVE", "Netizens criticize IVE airport fashion look")
+    assert gg_filter.should_reject_item("aespa", "December Girl Group Brand Reputation Rankings")
+    assert not gg_filter.should_reject_item("IVE", "IVE announces new mini album SWITCH")
+
+    # 2) Playlist por mood filtra boy group alucinado e gera links Spotify + YT Music
+    fake_playlist_json = {
+        "title": "Noite Synthwave GG",
+        "intro": "Separei umas joias perfeitas pra essa vibe!",
+        "tracks": [
+            {"group": "Stray Kids", "song": "God's Menu", "why": "Alucinação que deve ser barrada"},
+            {"group": "Dreamcatcher", "song": "Fairytale", "why": "Vocais intensos e atmosfera épica"},
+            {"group": "Red Velvet", "song": "Automatic", "why": "R&B noturno impecável"},
+        ],
+        "outro": "Me conta qual você curtiu mais!",
+    }
+    with patch.dict(os.environ, {"GEMINI_API_KEY": "fake"}), \
+         patch.object(ai, "generate_json", return_value=fake_playlist_json):
+        pl_html, rec_tracks = ai.generate_mood_playlist(
+            "synthwave noturno com vocais fortes",
+            recent_tracks=["Red Velvet — Automatic"],
+        )
+    assert "Stray Kids" not in pl_html
+    assert "Automatic" not in pl_html  # já recomendada recentemente -> não repete!
+    assert "Dreamcatcher" in pl_html
+    assert rec_tracks == ["Dreamcatcher — Fairytale"]
+    assert "open.spotify.com/search/" in pl_html and "music.youtube.com/search?q=" in pl_html
+
+    # 3) Fluxo interativo de callback_query: mood:custom -> próxima mensagem gera playlist + salva taste_profile!
+    st = {}
+    reply_custom, _ = telegram_commands.handle_callback_query("mood:custom", state=st)
+    assert "descreve" in reply_custom.lower()
+    assert st["pending_input"] == "playlist_description"
+
+    with patch.dict(os.environ, {"GEMINI_API_KEY": "fake"}), \
+         patch.object(telegram_commands, "load_all_config", return_value=([], [], dict(config.DEFAULT_SETTINGS))), \
+         patch.object(telegram_commands, "generate_mood_playlist", return_value="🎧 <b>Playlist custom</b>"):
+        reply_pl, markup_pl = telegram_commands._dispatch_command_with_markup(
+            "quero músicas tipo Dreamcatcher com synthwave noturno",
+            state=st,
+            allow_free_chat=True,
+        )
+    assert "Playlist custom" in reply_pl
+    assert markup_pl is not None
+    assert "pending_input" not in st
+    assert len(st.get("taste_profile") or []) == 1
+
+    # 4) Webhook processa callback_query corretamente (e chama answerCallbackQuery)
+    state_file = os.path.join(tmp_path, "cb_seen.json")
+    save_state({}, state_file)
+    cb_update = {
+        "callback_query": {
+            "id": "cb_123",
+            "data": "action:coluna",
+            "message": {"chat": {"id": 999}},
+        }
+    }
+    sent_cb = []
+    with patch.dict(os.environ, {"TELEGRAM_CHAT_ID": "999", "GEMINI_API_KEY": "fake", "TELEGRAM_UPDATE_JSON": json.dumps(cb_update)}), \
+         patch.object(process_webhook_update, "load_state", side_effect=lambda: load_state(state_file)), \
+         patch.object(process_webhook_update, "save_state", side_effect=lambda s: save_state(s, state_file)), \
+         patch.object(process_webhook_update, "answer_callback_query") as mock_ans, \
+         patch.object(telegram_commands, "load_all_config", return_value=([], [], dict(config.DEFAULT_SETTINGS))), \
+         patch.object(telegram_commands, "generate_kpop_column", return_value="🎙️ <b>Coluna da Sora • A força das b-sides</b>\nTexto incrível!"), \
+         patch.object(process_webhook_update, "send_telegram_message", side_effect=lambda t, **kw: sent_cb.append(t) or True):
+        process_webhook_update.main()
+    assert mock_ans.call_count == 1
+    assert len(sent_cb) == 1 and "Coluna da Sora" in sent_cb[0]
+
+    # 5) Check-in semanal de mood (sexta 17h BRT) + pílula editorial da noite (20h BRT)
+    friday_17h = datetime(2026, 12, 18, 17, 5, tzinfo=BRT)  # sexta-feira!
+    st_sched = {}
+    sent_sched = []
+    with patch.object(main_mod, "send_telegram_message", side_effect=lambda t, **kw: sent_sched.append((t, kw.get("reply_markup"))) or True):
+        assert main_mod._maybe_send_weekly_mood_checkin(st_sched, config.DEFAULT_SETTINGS, friday_17h) is True
+        # não repete na mesma semana
+        assert main_mod._maybe_send_weekly_mood_checkin(st_sched, config.DEFAULT_SETTINGS, friday_17h) is False
+    assert len(sent_sched) == 1 and "seleção musical da semana" in sent_sched[0][0]
+    assert sent_sched[0][1] is not None
+
+    # Pílula editorial da noite: rotação de 3 formatos (dia % 3: 0=coluna, 1=curiosidade, 2=raio-x de faixa)
+    day_col = datetime(2026, 12, 21, 20, 0, tzinfo=BRT)  # 21 % 3 == 0 -> coluna
+    with patch.dict(os.environ, {"GEMINI_API_KEY": "fake"}), \
+         patch.object(main_mod, "generate_kpop_column", return_value="🎙️ <b>Coluna</b>") as mock_col, \
+         patch.object(main_mod, "send_telegram_message", return_value=True):
+        assert main_mod._maybe_send_evening_editorial(st_sched, config.DEFAULT_SETTINGS, [], [], day_col) is True
+        assert mock_col.call_count == 1
+        assert main_mod._maybe_send_evening_editorial(st_sched, config.DEFAULT_SETTINGS, [], [], day_col) is False
+
+    day_cur = datetime(2026, 12, 22, 20, 0, tzinfo=BRT)  # 22 % 3 == 1 -> curiosidade
+    with patch.dict(os.environ, {"GEMINI_API_KEY": "fake"}), \
+         patch.object(main_mod, "generate_idol_curiosity", return_value="✨ <b>Você sabia?</b>") as mock_cur, \
+         patch.object(main_mod, "send_telegram_message", return_value=True):
+        assert main_mod._maybe_send_evening_editorial(st_sched, config.DEFAULT_SETTINGS, [], [], day_cur) is True
+        assert mock_cur.call_count == 1
+
+    day_spot = datetime(2026, 12, 23, 20, 0, tzinfo=BRT)  # 23 % 3 == 2 -> raio-x de faixa
+    with patch.dict(os.environ, {"GEMINI_API_KEY": "fake"}), \
+         patch.object(main_mod, "generate_spotlight_track_pill", return_value="🎼 <b>Raio-X</b>") as mock_spot, \
+         patch.object(main_mod, "send_telegram_message", return_value=True):
+        assert main_mod._maybe_send_evening_editorial(st_sched, config.DEFAULT_SETTINGS, [], [], day_spot) is True
+        assert mock_spot.call_count == 1
+
+    # 6) Modo Raio-X de Álbum (/album -> faixa 1 -> botão album:next -> "próxima faixa" -> pergunta livre sobre instrumental)
+    st_alb = {}
+    calls_alb = []
+
+    def fake_album_dd(album_name, track_number=1, focus=None):
+        calls_alb.append((album_name, track_number, focus))
+        return f"💿 <b>{album_name} • Faixa {track_number}</b> ({focus or 'completo'})"
+
+    with patch.dict(os.environ, {"GEMINI_API_KEY": "fake"}), \
+         patch.object(telegram_commands, "generate_album_track_deep_dive", side_effect=fake_album_dd), \
+         patch.object(telegram_commands, "load_all_config", return_value=([], [], dict(config.DEFAULT_SETTINGS))), \
+         patch.object(telegram_commands, "run_sora_agent", return_value="Na verdade é um <b>synth brass</b>!") as mock_chat:
+        r1, m1 = telegram_commands._dispatch_command_with_markup("/album Miniskirt - AOA", state=st_alb)
+        assert "Faixa 1" in r1 and m1 is not None
+        assert st_alb["album_session"] == {"album": "Miniskirt - AOA", "track_number": 1}
+
+        # clique em Próxima faixa -> Faixa 2
+        r2, _ = telegram_commands.handle_callback_query("album:next", state=st_alb)
+        assert "Faixa 2" in r2 and st_alb["album_session"]["track_number"] == 2
+
+        # clique em Mais do instrumental -> Faixa 2 focus=instrumental
+        r_inst, _ = telegram_commands.handle_callback_query("album:instrumental", state=st_alb)
+        assert "instrumental" in r_inst
+
+        # pergunta espontânea no chat recebe state com album_session automaticamente!
+        r_q, m_q = telegram_commands._dispatch_command_with_markup(
+            "É um saxofone no refrão?", state=st_alb, allow_free_chat=True
+        )
+        assert "synth brass" in r_q and m_q is not None
+        assert mock_chat.call_args.kwargs["state"]["album_session"]["track_number"] == 2
+
+        # atalho natural "próxima faixa" -> Faixa 3!
+        r3, _ = telegram_commands._dispatch_command_with_markup("próxima faixa", state=st_alb, allow_free_chat=True)
+        assert "Faixa 3" in r3 and st_alb["album_session"]["track_number"] == 3
+
+    assert calls_alb == [
+        ("Miniskirt - AOA", 1, None),
+        ("Miniskirt - AOA", 2, None),
+        ("Miniskirt - AOA", 2, "instrumental"),
+        ("Miniskirt - AOA", 3, None),
+    ]
+
+    print("sora v3 (strict GG filter + mood/custom playlist + columns + album deep dive + callbacks + Friday check-in) OK")
+
+
+def test_sora_agent_tool_calling_and_autonomous_actions():
+    # 1) Loop agêntico: Gemini chama search_music_catalog + remember_taste e depois sintetiza resposta
+    st = {}
+    tool_events = []
+    gemini_turns = [
+        {
+            "candidates": [
+                {
+                    "content": {
+                        "role": "model",
+                        "parts": [
+                            {"functionCall": {"name": "search_music_catalog", "args": {"query": "Spica", "entity": "album"}}},
+                            {"functionCall": {"name": "remember_taste", "args": {"note": "curte nugus vocais da 2ª geração"}}},
+                        ],
+                    }
+                }
+            ]
+        },
+        {
+            "candidates": [
+                {
+                    "content": {
+                        "role": "model",
+                        "parts": [
+                            {"text": "O <b>Spica</b> é uma joia vocal da 2ª geração — vale começar por <i>Russian Roulette</i>!"}
+                        ],
+                    }
+                }
+            ]
+        },
+    ]
+
+    fake_itunes_resp = MagicMock()
+    fake_itunes_resp.raise_for_status.return_value = None
+    fake_itunes_resp.json.return_value = {
+        "results": [
+            {"collectionId": 500, "artistName": "Stray Kids", "collectionName": "Filtrar", "releaseDate": "2024-01-01", "trackCount": 8},
+            {"collectionId": 501, "artistName": "SPICA", "collectionName": "Russian Roulette", "releaseDate": "2012-02-08", "trackCount": 6},
+        ]
+    }
+
+    with patch.dict(os.environ, {"GEMINI_API_KEY": "fake"}), \
+         patch.object(agent, "_call_gemini_raw", side_effect=gemini_turns), \
+         patch.object(security.get_http_session(), "get", return_value=fake_itunes_resp):
+        reply = agent.run_sora_agent(
+            "me apresenta um grupo nugu da 2ª geração com vocais absurdos",
+            state=st,
+            on_tool_call=lambda n, a: tool_events.append(n),
+        )
+
+    assert "Spica" in reply and "Russian Roulette" in reply
+    assert tool_events == ["search_music_catalog", "remember_taste"]
+    assert "curte nugus vocais da 2ª geração" in st["taste_profile"]
+
+    # 2) search_music_catalog filtra boy groups automaticamente
+    with patch.object(security.get_http_session(), "get", return_value=fake_itunes_resp):
+        cat = agent._tool_search_music_catalog("Spica", "album")
+    artists = [r["artist"] for r in cat["results"]]
+    assert "SPICA" in artists and "Stray Kids" not in artists
+
+    # 3) manage_group_list executa ação autônoma via group_manager
+    actions_done = []
+    res = agent._execute_tool(
+        "manage_group_list",
+        {"action": "mute", "group_name": "GrupoX"},
+        state=st,
+        group_manager=lambda act, grp: actions_done.append((act, grp)) or "Silenciado!",
+    )
+    assert res["ok"] is True and actions_done == [("mute", "GrupoX")]
+    print("sora agent (Function Calling + iTunes/anti-boygroup + remember_taste + manage_group_list) OK")
+
+
+def test_mega_regression_battery(tmp_path):
+    # --- 1) Defesa em profundidade: boy groups e fofoca tosca vs GGs de todas as gerações ---
+    must_block_artists = [
+        "Stray Kids", "SKZ", "BTS", "SEVENTEEN", "NCT 127", "NCT DREAM", "ENHYPEN",
+        "TXT", "TOMORROW X TOGETHER", "ATEEZ", "RIIZE", "ZEROBASEONE", "ZB1", "TWS",
+        "BOYNEXTDOOR", "Jungkook", "Hyunjin", "G-Dragon", "Cha Eunwoo", "Baekhyun",
+    ]
+    for artist in must_block_artists:
+        assert gg_filter.is_boy_group_name(artist), f"deveria bloquear boy group/solista masculino: {artist}"
+        assert gg_filter.should_reject_item(artist, f"{artist} releases new single"), f"should_reject falhou para {artist}"
+
+    must_block_gossip = [
+        "December Girl Group Brand Reputation Rankings Announced",
+        "Netizens criticize IVE member for airport fashion look",
+        "K-netz slam idol over alleged attitude controversy",
+        "Top 10 Most Beautiful K-pop Idols visuals go viral",
+        "Idol sparks dating rumor after matching bracelet",
+        "Netizens react to plastic surgery speculation",
+    ]
+    for headline in must_block_gossip:
+        assert gg_filter.should_reject_item("IVE", headline), f"deveria bloquear fofoca tosca: {headline}"
+
+    must_allow_gg = [
+        ("Wonder Girls", "REBOOT 10th anniversary retrospective"),
+        ("f(x)", "Pink Tape album production analysis"),
+        ("AOA", "Miniskirt instrumental breakdown"),
+        ("SPICA", "Russian Roulette live vocal stage"),
+        ("GFRIEND", "Time for the Moon Night orchestral arrangement"),
+        ("Red Velvet", "Automatic R&B production credits"),
+        ("IU", "Palette album tracklist and lyrics"),
+        ("Sunmi", "Full Moon and Tail concept evolution"),
+        ("IVE", "IVE announces new mini album SWITCH"),
+        ("Billlie", "Billlie releases cinematic concept film"),
+        ("RESCENE", "RESCENE announces comeback date"),
+        ("KiiiKiii", "KiiiKiii debuts with new single"),
+        ("Hearts2Hearts", "Hearts2Hearts reveals debut MV"),
+        ("A20 LITE", "A20 LITE debut showcase announced"),
+    ]
+    for grp, title in must_allow_gg:
+        assert not gg_filter.is_boy_group_name(grp), f"falso positivo em boy group: {grp}"
+        assert not gg_filter.should_reject_item(grp, title), f"falso positivo em should_reject: {grp} - {title}"
+
+    # --- 2) Fallback automático de modelos (503 -> 503 -> 200) + grounding 400 retry + safetySettings ---
+    ai.reset_circuit_breaker()
+    called_urls = []
+    seen_payloads = []
+
+    def fake_post_fallback(url, headers=None, json=None, timeout=None):
+        called_urls.append(url)
+        seen_payloads.append(json)
+        resp = MagicMock()
+        if "gemini-flash-lite-latest" in url:
+            resp.status_code = 200
+            resp.raise_for_status.return_value = None
+            resp.json.return_value = {"candidates": [{"content": {"parts": [{"text": "Resposta via fallback lite!"}]}}]}
+        else:
+            resp.status_code = 503
+            resp.headers = {}
+            resp.raise_for_status.side_effect = requests.exceptions.HTTPError("503 Unavailable", response=resp)
+        return resp
+
+    with patch.dict(os.environ, {"GEMINI_API_KEY": "fake"}), \
+         patch.object(security.get_http_session(), "post", side_effect=fake_post_fallback), \
+         patch.object(ai.time, "sleep"):
+        out_fb = ai.generate_text("teste fallback")
+    assert out_fb == "Resposta via fallback lite!"
+    assert any("gemini-flash-latest" in u for u in called_urls)
+    assert any("gemini-2.5-flash" in u for u in called_urls)
+    assert any("gemini-flash-lite-latest" in u for u in called_urls)
+    assert "safetySettings" in seen_payloads[0]
+
+    # Grounding 400 -> retenta imediatamente sem `tools` no mesmo modelo
+    ai.reset_circuit_breaker()
+    grounding_payloads = []
+
+    def fake_post_grounding_400(url, headers=None, json=None, timeout=None):
+        grounding_payloads.append(dict(json))
+        resp = MagicMock()
+        if "tools" in json:
+            resp.status_code = 400
+            resp.headers = {}
+            resp.raise_for_status.side_effect = requests.exceptions.HTTPError("400 Tools unsupported", response=resp)
+        else:
+            resp.status_code = 200
+            resp.raise_for_status.return_value = None
+            resp.json.return_value = {"candidates": [{"content": {"parts": [{"text": "Sem grounding OK"}]}}]}
+        return resp
+
+    with patch.dict(os.environ, {"GEMINI_API_KEY": "fake"}), \
+         patch.object(security.get_http_session(), "post", side_effect=fake_post_grounding_400), \
+         patch.object(ai.time, "sleep"):
+        out_g = ai.generate_text("teste grounding", use_search_grounding=True)
+    assert out_g == "Sem grounding OK"
+    assert "tools" in grounding_payloads[0] and "tools" not in grounding_payloads[1]
+
+    # --- 3) Agente: mode=NONE na síntese final, filtro de `thought`, e fallback garantido se MAX_TOKENS ---
+    st_ag = {}
+    captured_include_tools = []
+    turns_max_tokens = [
+        {
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [{"functionCall": {"name": "search_web_kpop", "args": {"query": "kpop girl group debut 2026"}}}],
+                }
+            }]
+        },
+        # simula Gemini 2.5 Flash gastando tokens em `thought` e devolvendo texto visível vazio!
+        {
+            "candidates": [{
+                "finishReason": "MAX_TOKENS",
+                "content": {"role": "model", "parts": [{"thought": True, "text": "pensamento interno"}]},
+            }]
+        },
+    ]
+
+    def fake_call_raw(contents, system_instruction, include_tools=True, max_output_tokens=2500):
+        captured_include_tools.append(include_tools)
+        assert "DATA DE HOJE:" in system_instruction
+        return turns_max_tokens.pop(0)
+
+    with patch.dict(os.environ, {"GEMINI_API_KEY": "fake"}), \
+         patch.object(agent, "_call_gemini_raw", side_effect=fake_call_raw), \
+         patch.object(agent, "_tool_search_web_kpop", return_value={"results": [{"title": "A20 LITE debut 2026", "snippet": "New GG"}]}), \
+         patch.object(ai, "generate_text", return_value="<b>A20 LITE</b> debutou em 2026!"):
+        ans_ag = agent.run_sora_agent("quais gg debutaram recentemente?", state=st_ag)
+    assert ans_ag == "<b>A20 LITE</b> debutou em 2026!"
+    assert "pensamento interno" not in ans_ag
+
+    # Verifica que _tool_search_web_kpop extrai resultados DuckDuckGo e filtra boy groups
+    ddg_html = (
+        '<a class="result__a" href="https://x.com/1">Stray Kids World Tour 2026</a>'
+        '<a class="result__snippet">Boy group tour</a>'
+        '<a class="result__a" href="https://x.com/2">A20 LITE Girl Group Debut 2026</a>'
+        '<a class="result__snippet">New rookie girl group debuts with synthpop single</a>'
+    ).encode("utf-8")
+    with patch.object(agent, "fetch_bounded_bytes", side_effect=[ddg_html, b"<rss></rss>"]):
+        web_res = agent._tool_search_web_kpop("kpop girl group debut 2026")
+    web_titles = [r["title"] for r in web_res["results"]]
+    assert any("A20 LITE" in t for t in web_titles)
+    assert not any("Stray Kids" in t for t in web_titles)
+
+    # --- 4) Anti-repetição de músicas entre playlist e turno seguinte no chat ---
+    st_rep = {}
+    fake_pl_1 = {
+        "title": "Vibe Provocativa",
+        "intro": "Seleção:",
+        "tracks": [
+            {"group": "Sunmi", "song": "Full Moon", "why": "Tensão"},
+            {"group": "Hwasa", "song": "Maria", "why": "Atitude"},
+            {"group": "BIBI", "song": "Kazino", "why": "Mistério"},
+        ],
+        "outro": "Qual curtiu?",
+    }
+    with patch.dict(os.environ, {"GEMINI_API_KEY": "fake"}), \
+         patch.object(telegram_commands, "load_all_config", return_value=([], [], dict(config.DEFAULT_SETTINGS))), \
+         patch.object(ai, "generate_json", return_value=fake_pl_1):
+        r_pl, _ = telegram_commands._dispatch_command_with_markup("/playlist provocativa", state=st_rep)
+    assert "Sunmi — Full Moon" in st_rep["recent_recommended_tracks"]
+    assert "Hwasa — Maria" in st_rep["recent_recommended_tracks"]
+    assert "BIBI — Kazino" in st_rep["recent_recommended_tracks"]
+
+    # No turno seguinte ("mais sexy"), o histórico completo (>500 chars) e recent_recommended_tracks vão pro agente!
+    with patch.dict(os.environ, {"GEMINI_API_KEY": "fake"}), \
+         patch.object(telegram_commands, "load_all_config", return_value=([], [], dict(config.DEFAULT_SETTINGS))), \
+         patch.object(telegram_commands, "run_sora_agent", return_value="Novas faixas sem repetir!") as mock_ag:
+        telegram_commands._dispatch_command_with_markup("mais sexy", state=st_rep, allow_free_chat=True)
+    passed_st = mock_ag.call_args.kwargs["state"]
+    assert "BIBI — Kazino" in passed_st["recent_recommended_tracks"]
+
+    # --- 5) HTML entities: R&B e Q&A nunca viram R&B; / Q&A; ---
+    for sample in ("R&B", "Q&A", "rock & roll", "<b>R&B</b> e <i>city pop</i>"):
+        sanitized = security.sanitize_telegram_html_strict(sample)
+        plain = telegram_notify.strip_html(sanitized)
+        assert "R&B;" not in plain and "Q&A;" not in plain
+
+    # --- 6) Roteamento natural de álbum/faixa e todos os 10 moods ---
+    st_nat = {}
+    with patch.dict(os.environ, {"GEMINI_API_KEY": "fake"}), \
+         patch.object(telegram_commands, "generate_album_track_deep_dive", return_value="💿 <b>Faixa 1</b>") as mock_alb_nat, \
+         patch.object(telegram_commands, "generate_song_deep_dive", return_value="💿 <b>Raio-X</b>") as mock_trk_nat:
+        r_nat_a, m_nat_a = telegram_commands._dispatch_command_with_markup(
+            "raio x do album do gfriend time for the moon night", state=st_nat, allow_free_chat=True
+        )
+        assert "Faixa 1" in r_nat_a and m_nat_a is not None and mock_alb_nat.call_count == 1
+        r_nat_t, _ = telegram_commands._dispatch_command_with_markup(
+            "raio x da música Automatic do Red Velvet", state=st_nat, allow_free_chat=True
+        )
+        assert "Raio-X" in r_nat_t and mock_trk_nat.call_count == 1
+
+    # Todos os 10 moods do teclado existem em MOOD_LABELS
+    kb = telegram_notify.mood_selector_keyboard()
+    cb_keys = [btn["callback_data"] for row in kb["inline_keyboard"] for btn in row]
+    assert len(cb_keys) == 11  # 10 moods + custom
+    for k in cb_keys:
+        if k != "mood:custom":
+            assert k.split(":", 1)[1] in ai.MOOD_LABELS
+
+    print("mega regression battery (GG/boygroup + 503/400 fallback + agent thinking/DDG + anti-repeat + R&B + natural routing + 10 moods) OK")
+
+
+def test_selcas_calendar_shelf_feedback_and_photo_upload():
+    from datetime import date
+
+    today = date(2026, 12, 22)
+    # 1) Diferenciação precisa de selca NOVA vs throwback/fanart/meme pela data YYMMDD
+    assert sns_selcas.parse_yymmdd_date("261222 Wonyoung Instagram Update") == date(2026, 12, 22)
+    assert sns_selcas.is_fresh_selca_post("261222 Wonyoung Instagram Update", today_date=today)
+    assert sns_selcas.is_fresh_selca_post("261221 Karina Bubble Update (translation)", today_date=today)
+    assert not sns_selcas.is_fresh_selca_post("190510 Eunha Instagram Update", today_date=today)  # foto antiga!
+    assert not sns_selcas.is_fresh_selca_post("261222 Wonyoung Throwback", today_date=today)
+    assert not sns_selcas.is_fresh_selca_post("261222 IVE Fanart", today_date=today)
+    assert not sns_selcas.is_fresh_selca_post("261222 Funny Meme", today_date=today)
+
+    # 2) fetch_fresh_selcas extrai imagem direta i.redd.it + filtra throwbacks
+    now_struct = time.gmtime()
+    selca_rss = f"""<?xml version="1.0" encoding="UTF-8"?>
+    <feed xmlns="http://www.w3.org/2005/Atom">
+      <entry>
+        <title>261222 Wonyoung Instagram Update</title>
+        <link href="https://www.reddit.com/r/IVE/comments/abc1"/>
+        <updated>{time.strftime('%Y-%m-%dT%H:%M:%SZ', now_struct)}</updated>
+        <content type="html">&lt;a href="https://i.redd.it/wonyoung_new.jpg"&gt;[link]&lt;/a&gt; Selca fofa</content>
+      </entry>
+      <entry>
+        <title>201105 Old Instagram Throwback</title>
+        <link href="https://www.reddit.com/r/IVE/comments/abc2"/>
+        <updated>{time.strftime('%Y-%m-%dT%H:%M:%SZ', now_struct)}</updated>
+        <content type="html">&lt;a href="https://i.redd.it/old.jpg"&gt;[link]&lt;/a&gt;</content>
+      </entry>
+    </feed>""".encode("utf-8")
+
+    st_sc = {}
+    with patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("GEMINI_API_KEY", None)
+        with patch.object(sns_selcas, "fetch_bounded_bytes", return_value=selca_rss):
+            found = sns_selcas.fetch_fresh_selcas(
+                state=st_sc,
+                favorite_groups=[{"name": "IVE", "subreddit": "IVE"}],
+                today_date=today,
+            )
+    assert len(found) == 1
+    assert found[0]["image_url"] == "https://i.redd.it/wonyoung_new.jpg"
+    assert "Wonyoung" in found[0]["caption"]
+
+    # 3) send_telegram_photo faz upload direto dos bytes (multipart) quando URL externa falha!
+    upload_calls = []
+
+    def fake_tg_post(url, json=None, data=None, files=None, timeout=None):
+        upload_calls.append((bool(json), bool(files)))
+        r = MagicMock()
+        if json is not None:
+            r.status_code = 400
+            r.text = "Bad Request: failed to get HTTP URL content"
+        else:
+            r.status_code = 200
+            r.text = '{"ok": true}'
+        return r
+
+    with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "tok", "TELEGRAM_CHAT_ID": "123"}), \
+         patch.object(security.get_http_session(), "post", side_effect=fake_tg_post), \
+         patch.object(telegram_notify, "fetch_bounded_bytes", return_value=b"\xff\xd8\xffFAKEJPG"), \
+         patch.object(telegram_notify.time, "sleep"):
+        ok_up = telegram_notify.send_telegram_photo("https://i.redd.it/wonyoung_new.jpg", "📸 <b>IVE</b>")
+    assert ok_up is True and upload_calls == [(True, False), (False, True)]
+
+    # 4) Agenda de comebacks + lembrete na véspera (filtra boy group e não repete!)
+    st_cal = {}
+    dt_now = datetime(2026, 12, 22, 20, 0, tzinfo=BRT)
+    fake_extracted = [
+        {"group": "Stray Kids", "date": "2026-12-23", "title": "Boy Album", "kind": "comeback"},
+        {"group": "IVE", "date": "2026-12-23", "title": "SWITCH", "kind": "comeback"},
+        {"group": "OldGG", "date": "2026-11-01", "title": "Passado", "kind": "comeback"},
+    ]
+    dummy_items = [UpdateItem(id="c1", group="IVE", source="kpop_rss", kind="comeback", title="IVE SWITCH Dec 23")]
+    with patch.dict(os.environ, {"GEMINI_API_KEY": "fake"}), \
+         patch.object(comeback_calendar, "generate_json", return_value=fake_extracted):
+        added = comeback_calendar.extract_and_update_calendar(dummy_items, st_cal, now_local=dt_now)
+    assert added == 1
+    assert len(st_cal["comeback_calendar"]) == 1 and st_cal["comeback_calendar"][0]["group"] == "IVE"
+
+    rem1 = comeback_calendar.get_eve_reminders(st_cal, now_local=dt_now)
+    assert rem1 is not None and "IVE" in rem1 and "SWITCH" in rem1
+    assert comeback_calendar.get_eve_reminders(st_cal, now_local=dt_now) is None  # não repete!
+
+    cal_view = comeback_calendar.format_calendar_view(st_cal, now_local=dt_now, live_fallback=False)
+    assert "23/12" in cal_view and "IVE" in cal_view
+
+    # 5) Estante de álbuns (/estante + shelf:resume:0) + Feedback (❤️ / 👎) + Capa de álbum
+    st_sh = {"chat_history": [{"role": "model", "text": "🎧 Noite Synthwave GG\nfaixas..."}]}
+    with patch.dict(os.environ, {"GEMINI_API_KEY": "fake"}), \
+         patch.object(telegram_commands, "generate_album_track_deep_dive", return_value="💿 <b>Faixa ok</b>") as mock_alb:
+        telegram_commands._dispatch_command_with_markup("/album REBOOT - Wonder Girls", state=st_sh)
+        r_sh, m_sh = telegram_commands._dispatch_command_with_markup("/estante", state=st_sh)
+        assert "REBOOT - Wonder Girls" in r_sh and m_sh is not None
+        # clicar em shelf:resume:0 avança pra Faixa 2!
+        telegram_commands.handle_callback_query("shelf:resume:0", state=st_sh)
+        assert mock_alb.call_args_list[-1].kwargs["track_number"] == 2
+
+        r_like, _ = telegram_commands.handle_callback_query("feedback:like", state=st_sh)
+        assert "Anotado" in r_like and any("curtiu:" in t for t in st_sh["taste_profile"])
+        r_dis, _ = telegram_commands.handle_callback_query("feedback:dislike", state=st_sh)
+        assert "calibrar" in r_dis and len(st_sh["disliked_vibes"]) == 1
+
+    # 6) Prompt customizado desacoplado (env > arquivo local > default público)
+    with tempfile.TemporaryDirectory() as tmp_p:
+        local_p = os.path.join(tmp_p, "persona_local.txt")
+        with patch.object(ai, "_LOCAL_PERSONA_PATH", local_p):
+            with patch.dict(os.environ, {"SORA_CUSTOM_PROMPT": ""}):
+                assert ai.get_system_prompt() == ai.DEFAULT_SORA_SYSTEM_PROMPT
+            with open(local_p, "w", encoding="utf-8") as f:
+                f.write("Persona local secreta")
+            with patch.dict(os.environ, {"SORA_CUSTOM_PROMPT": ""}):
+                assert ai.get_system_prompt() == "Persona local secreta"
+            with patch.dict(os.environ, {"SORA_CUSTOM_PROMPT": "Persona do GitHub Secret"}):
+                assert ai.get_system_prompt() == "Persona do GitHub Secret"
+
+    print("selcas (YYMMDD + i.redd.it + bytes upload) + comeback calendar + album shelf + feedback + custom prompt OK")
 
 
 def run_all():
@@ -1072,6 +1641,10 @@ def run_all():
         test_security_redaction_url_validation_html_sanitizer_and_limits()
         test_performance_etag_circuit_breaker_chunking_and_webhook_skip(tmp_path)
         test_end_to_end_ampersand_urls_legacy_state_and_late_mute(tmp_path)
+        test_sora_v3_strict_gg_filter_mood_playlist_columns_and_callbacks(tmp_path)
+        test_sora_agent_tool_calling_and_autonomous_actions()
+        test_mega_regression_battery(tmp_path)
+        test_selcas_calendar_shelf_feedback_and_photo_upload()
     print("\nTODOS OS TESTES PASSARAM")
 
 

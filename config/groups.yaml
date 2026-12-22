@@ -1,43 +1,33 @@
-# Configuração da Sora (Radar de Girl Groups + Grupos Favoritos).
+# Configuração da Sora (100% Girl Groups — Revista Interativa + Radar + Favoritos).
 #
-# Mesmo com `groups: []` abaixo, a Sora já acompanha TODA a cena de girl groups
-# automaticamente pelo Radar Geral (Soompi, NME, r/kpop), descartando 100% de
-# boy groups.
-#
-# Use `/mute NomeDoGrupo` no Telegram pra silenciar qualquer grupo que não te
-# interesse, e `/fav NomeDoGrupo` pra acompanhar os seus favoritos bem de perto
-# (YouTube + lançamentos com capa no iTunes/Spotify + notícias).
+# Mesmo com `groups: []`, a Sora já acompanha toda a bolha de girl groups
+# (Soompi, NME, r/kpop e r/kpopthoughts), bloqueando 100% de boy groups e
+# fofoca tosca coreana.
 
 settings:
   # Radar Geral de Girl Groups (cobre todos os GGs + novos debuts automaticamente)
   radar_enabled: true
-  # Inclui solistas femininas de K-pop (ex: solos de integrantes de GGs, IU, Taeyeon, etc.)
+  # true = girl groups + solistas femininas (IU, Sunmi, Taeyeon, Chungha, solos de integrantes de GGs...)
   include_female_soloists: true
-  # Fuso horário usado pras Edições Diárias
+  # Fuso horário usado pras Edições Diárias e check-in de mood
   timezone: "America/Sao_Paulo"
   # Horários das Edições Diárias (almoço e noite, horário de Brasília)
   edition_hours: [12, 20]
   # Envia MV oficial novo e álbum/single novo na hora (plantão com capa e botões)
   instant_mv_and_releases: true
+  # Envia pílula editorial à noite (alternando colunas, curiosidades e Raio-X de faixa)
+  evening_editorial_enabled: true
+  # Envia até 2 selcas novas / traduções de Bubble com foto direta no Telegram à noite
+  selcas_enabled: true
+  # Extrai datas de comebacks/debuts automaticamente e avisa na véspera
+  calendar_reminders_enabled: true
+  # Check-in semanal perguntando seu mood com botões pra montar sua playlist
+  weekly_mood_checkin_enabled: true
+  mood_checkin_weekday: 4  # 0=segunda, 4=sexta, 6=domingo
+  mood_checkin_hour: 17
 
-# Grupos/solistas silenciados manualmente (também dá pra usar `/mute Nome` no Telegram)
+# Grupos silenciados manualmente (também dá pra usar `/mute Nome` no Telegram)
 muted_groups: []
 
-# Grupos favoritos monitorados de perto (também dá pra adicionar via `/fav Nome` no Telegram)
+# Girl groups favoritos monitorados de perto (também via `/fav Nome` no Telegram)
 groups: []
-
-# Exemplo de bloco de grupo favorito (opcional — copie e descomente se quiser):
-#
-# groups:
-#   - name: "IVE"
-#     aliases: ["아이브"]
-#     korean_name: "아이브"
-#     youtube_channel_ids:
-#       - "UC-Fnix71vRP64WXeo0ikd0Q"
-#     # Se colocar canal de agência (ex: STARSHIP, HYBE, JYP), ative pra filtrar só vídeos do grupo:
-#     youtube_filter_by_name: false
-#     itunes_artist_ids:
-#       - "1597821242"
-#     google_news_query: "IVE kpop"
-#     melon_artist_id: "3055146"
-#     paused: false

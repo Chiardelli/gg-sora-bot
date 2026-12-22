@@ -83,6 +83,29 @@ def _high_res_artwork(album):
     return url.replace("100x100bb", "600x600bb").replace("60x60bb", "600x600bb")
 
 
+def find_album_artwork(query):
+    """Busca a capa em alta resolução (600x600) de um álbum no iTunes pra
+    ilustrar o início do modo /album."""
+    q = (query or "").strip()
+    if not q:
+        return ""
+    try:
+        resp = get_http_session().get(
+            ITUNES_SEARCH_URL,
+            params={"term": q, "entity": "album", "limit": 3},
+            timeout=(5, 8),
+        )
+        resp.raise_for_status()
+        results = resp.json().get("results") or []
+        for r in results:
+            art = _high_res_artwork(r)
+            if art:
+                return art
+    except Exception:
+        pass
+    return ""
+
+
 def check_itunes(group, state):
     items_out = []
     artist_ids = group.get("itunes_artist_ids") or []

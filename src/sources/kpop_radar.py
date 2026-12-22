@@ -17,6 +17,7 @@ import feedparser
 
 from ai import curate_radar_items, is_enabled as ai_is_enabled
 from config import build_muted_set, is_group_muted
+from gg_filter import is_known_girl_group, should_reject_item
 from models import UpdateItem, normalize_group_name, stable_item_id
 from security import fetch_bounded_bytes, is_safe_http_url, safe_error_summary
 
@@ -32,14 +33,21 @@ RADAR_FEEDS = [
         "name": "NME",
         "source": "kpop_rss",
         "url": "https://www.nme.com/news/music/k-pop/feed",
-        "max_entries": 12,
+        "max_entries": 10,
         "optional": True,
     },
     {
         "name": "r/kpop",
         "source": "reddit",
-        "url": "https://www.reddit.com/r/kpop/new/.rss",
-        "max_entries": 25,
+        "url": "https://www.reddit.com/r/kpop/hot/.rss",
+        "max_entries": 20,
+        "optional": True,
+    },
+    {
+        "name": "r/kpopthoughts",
+        "source": "reddit_buzz",
+        "url": "https://www.reddit.com/r/kpopthoughts/hot/.rss",
+        "max_entries": 15,
         "optional": True,
     },
 ]
@@ -137,6 +145,11 @@ def _fetch_feed(feed_cfg, http_cache_snapshot=None):
 
         raw_summary = entry.get("summary") or entry.get("description") or ""
         snippet = _clean_html_snippet(raw_summary)
+
+        # pré-filtro determinístico: descarta boy groups (ex: Stray Kids) e fofoca tosca antes mesmo da IA!
+        if should_reject_item("", title, snippet):
+            continue
+
         image_url = _extract_image_url(entry)
 
         item_id = stable_item_id(feed_cfg["source"], link)
@@ -145,7 +158,7 @@ def _fetch_feed(feed_cfg, http_cache_snapshot=None):
                 id=item_id,
                 group="",
                 source=feed_cfg["source"],
-                kind="news",
+                kind="buzz" if feed_cfg["source"] == "reddit_buzz" else "news",
                 title=title,
                 url=link,
                 summary=snippet,
@@ -202,7 +215,7 @@ def _prune_radar_seen(seen_map):
 
 def _fallback_without_ai(candidates, favorite_groups, muted_groups):
     """Sem IA disponível, mantém apenas itens que mencionem explicitamente um
-    grupo favorito (ou 'girl group') e nunca deixa passar boy groups soltos."""
+    grupo favorito (e que passem no filtro rígido anti-boygroup/anti-fofoca)."""
     kept = []
     fav_pairs = []
     for g in favorite_groups or []:
@@ -213,6 +226,8 @@ def _fallback_without_ai(candidates, favorite_groups, muted_groups):
         fav_pairs.append((name, [a.lower() for a in aliases if a]))
 
     for it in candidates:
+        if should_reject_item(it.group, it.title, it.summary):
+            continue
         haystack = f"{it.title} {it.summary}".lower()
         matched_fav = None
         for canonical, aliases in fav_pairs:
@@ -228,10 +243,6 @@ def _fallback_without_ai(candidates, favorite_groups, muted_groups):
             if "[mv]" in haystack or "music video" in haystack:
                 it.kind = "mv"
                 it.urgent = True
-            kept.append(it)
-        elif "girl group" in haystack:
-            it.group = "Girl Groups"
-            it.is_favorite = False
             kept.append(it)
     return kept
 
@@ -334,11 +345,19 @@ def check_kpop_radar(state, favorite_groups=None, muted_groups=None, settings=No
             idx = entry["index"]
             item = chunk[idx]
             group_name = entry.get("group") or item.group
-            if is_group_muted(group_name, muted_set):
+            norm_g = normalize_group_name(group_name)
+            is_fav = norm_g in fav_norm_map
+
+            # pós-filtro determinístico: bloqueia qualquer boy group ou fofoca tosca
+            if is_group_muted(group_name, muted_set) or should_reject_item(
+                group_name,
+                item.title,
+                entry.get("pt_summary") or item.summary,
+                allow_if_favorite=is_fav or is_known_girl_group(group_name),
+            ):
                 continue
 
-            norm_g = normalize_group_name(group_name)
-            if norm_g in fav_norm_map:
+            if is_fav:
                 item.group = fav_norm_map[norm_g]
                 item.is_favorite = True
             else:

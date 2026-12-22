@@ -28,6 +28,19 @@ export default {
       return new Response("bad request", { status: 400 });
     }
 
+    // Se for clique em botão inline e TELEGRAM_BOT_TOKEN estiver configurado no Worker,
+    // confirma o clique na borda (<100ms) pra tirar o reloginho do Telegram imediatamente!
+    if (update && update.callback_query && update.callback_query.id && env.TELEGRAM_BOT_TOKEN) {
+      fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/answerCallbackQuery`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          callback_query_id: update.callback_query.id,
+          text: "Sora preparando sua resposta... ✨",
+        }),
+      }).catch(() => {});
+    }
+
     const ghResp = await fetch(`https://api.github.com/repos/${env.GITHUB_REPO}/dispatches`, {
       method: "POST",
       headers: {

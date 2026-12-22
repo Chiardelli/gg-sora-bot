@@ -19,17 +19,22 @@ Ela trabalha em **2 camadas**:
 
 ## Comandos no Telegram
 
-- **`/mute NomeDoGrupo`** (ou `/block`) — silencia um grupo/solista do Radar e de todas as notificações.
-- **`/unmute NomeDoGrupo`** — volta a mostrar um grupo silenciado.
-- **`/muted`** — lista os grupos silenciados.
-- **`/fav NomeDoGrupo`** (ou `/addgroup`) — adiciona aos seus Favoritos (busca YouTube e iTunes automaticamente).
-- **`/unfav NomeDoGrupo`** (ou `/removegroup`) — remove dos Favoritos.
-- **`/listgroups`** — mostra o status do Radar, seus Favoritos e grupos silenciados.
-- **`/edicao`** (ou `/agora`) — envia imediatamente o que já acumulou pra próxima edição.
-- **`/recommend`** — sugere novos girl groups/solistas femininas parecidos com o seu gosto.
-- **`/pausegroup Nome`** / **`/resumegroup Nome`** — pausa/reativa um grupo favorito.
+- **`/album [Álbum - Grupo]`** — explora um álbum faixa a faixa com **capa 600×600** (quem compôs e produziu, o que foi feito no instrumental/arranjo, bastidores e tradução + significado da letra), com botões `⏭️ Próxima faixa`, `🎹 Mais do instrumental` e `📖 Mais da letra`.
+- **`/estante`** — mostra sua Estante de Álbuns explorados com botões pra retomar qualquer disco exatamente de onde parou.
+- **`/faixa Música - Grupo`** — Raio-X completo de uma música específica.
+- **`/selcas [grupo]`** — envia **selcas novas** (com upload direto da foto no chat, sem links pro Instagram/Twitter!), traduções de Bubble/Weverse e interações divertidas com legenda da Sora (também chegam até 2 por noite automaticamente).
+- **`/calendario`** — agenda automática de próximos comebacks e debuts de girl groups (com lembrete automático na véspera!).
+- **`/mood`** — abre 10 moods clicáveis + opção de descrição personalizada pra Sora montar sua seleção musical de girl groups e solistas femininas com links pro Spotify e YouTube Music (e botões `❤️ Amei` / `👎 Não é minha vibe` pra calibrar seu gosto).
+- **`/playlist sua descrição`** — descreva detalhadamente o estilo/vibe que você quer ouvir e a Sora monta uma playlist comentada sob medida (misturando titles e b-sides!).
+- **`/coluna [tema]`** — mini-coluna em texto estilo *@kpoppersensato* analisando conceitos, eras, evolução musical ou bastidores de girl groups.
+- **`/curiosidade [grupo]`** — curiosidade real sobre integrantes ou bastidores criativos (zero fofoca tosca coreana).
+- **`/buzz`** (ou `/trending`) — pesquisa o que tá em alta hoje na bolha de girl groups (usando Google Search Grounding do Gemini).
+- **`/descobrir`** (ou `/recommend`) — sugere novos girl groups (title + b-side) com base nos seus favoritos e no seu perfil de gosto.
+- **`/edicao`** (ou `/agora`) — envia imediatamente a edição acumulada (enxuta, máx. 5 destaques contados pela Sora).
+- **`/mute NomeDoGrupo`** / **`/unmute`** / **`/muted`** — silencia ou gerencia grupos que você não quer ver.
+- **`/fav NomeDoGrupo`** / **`/unfav`** / **`/listgroups`** — acompanha seus girl groups favoritos de perto (YouTube + lançamentos).
 - **`/help`** — mostra a lista de comandos.
-- **Conversa livre:** pode mandar uma pergunta normal direto no chat (ex: *"o que rolou com o IVE essa semana?"*) sem precisar digitar `/ask`! *(Mensagens de conversa livre são enviadas à API do Google Gemini com limite de tamanho e rate limit.)*
+- **Conversa livre com memória:** mande mensagens normais direto no chat — a Sora lembra das últimas trocas e vai aprendendo seu gosto musical! *(Mensagens de conversa livre são enviadas à API do Google Gemini com janela enxuta e rate limit para economizar tokens.)*
 
 ## O que ela monitora
 

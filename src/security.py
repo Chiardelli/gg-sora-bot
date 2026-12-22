@@ -284,7 +284,11 @@ class _TelegramHTMLSanitizer(HTMLParser):
         self.out.append(html.escape(data, quote=False))
 
     def handle_entityref(self, name):
-        self.out.append(f"&{name};")
+        if name in ("amp", "lt", "gt", "quot", "apos"):
+            self.out.append(f"&{name};")
+        else:
+            # evita corromper "R&B" em "R&B;" quando HTMLParser lê "&B"
+            self.out.append(f"&amp;{name}")
 
     def handle_charref(self, name):
         self.out.append(f"&#{name};")

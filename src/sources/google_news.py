@@ -21,6 +21,7 @@ from urllib.parse import quote
 import feedparser
 
 from ai import curate_favorite_news, is_enabled as ai_is_enabled
+from gg_filter import should_reject_item
 from models import UpdateItem, stable_item_id
 from security import fetch_bounded_bytes, is_safe_http_url, safe_error_summary
 
@@ -201,6 +202,10 @@ def check_google_news(group, state):
         now = time.time()
         candidates = []
         for e in new_entries:
+            title = e.get("title") or "Notícia nova"
+            snippet = e.get("summary") or title
+            if should_reject_item(group["name"], title, snippet, allow_if_favorite=True):
+                continue
             pub_ts = calendar.timegm(e["published_parsed"]) if e.get("published_parsed") else now
             candidates.append(
                 UpdateItem(
@@ -208,9 +213,9 @@ def check_google_news(group, state):
                     group=group["name"],
                     source="google_news",
                     kind="news",
-                    title=e.get("title") or "Notícia nova",
+                    title=title,
                     url=e["link"],
-                    summary=e.get("summary") or e.get("title") or "",
+                    summary=snippet,
                     source_name=e.get("source_name") or "Google News",
                     language=e.get("locale") or "pt-BR",
                     published_ts=float(pub_ts),

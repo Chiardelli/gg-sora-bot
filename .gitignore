@@ -8,4 +8,5 @@ node_modules/
 .wrangler/
 
 config/groups_bot.yaml
+config/persona_local.txt
 state/seen.json
