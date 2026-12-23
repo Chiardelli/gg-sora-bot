@@ -166,7 +166,9 @@ def generate_text(
 
     gen_config = {"temperature": temperature}
     if max_output_tokens:
-        gen_config["maxOutputTokens"] = int(max_output_tokens)
+        # modelos thinking (gemini-flash-latest / gemini-2.5-flash) descontam tokens
+        # internos de raciocínio de maxOutputTokens; piso de 2048 evita respostas cortadas no meio
+        gen_config["maxOutputTokens"] = max(int(max_output_tokens), 2048)
     if response_mime_type:
         gen_config["responseMimeType"] = response_mime_type
 
@@ -208,7 +210,7 @@ def generate_text(
                 if not candidates:
                     return None
                 parts = candidates[0].get("content", {}).get("parts", []) or []
-                text = "".join(p.get("text", "") for p in parts).strip()
+                text = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
                 return text or None
             except requests.exceptions.HTTPError as exc:
                 last_exc = exc
@@ -229,7 +231,7 @@ def generate_text(
                         candidates = data.get("candidates") or []
                         if candidates:
                             parts = candidates[0].get("content", {}).get("parts", []) or []
-                            text = "".join(p.get("text", "") for p in parts).strip()
+                            text = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
                             if text:
                                 return text
                     except Exception as retry_exc:

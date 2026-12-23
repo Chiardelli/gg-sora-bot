@@ -97,7 +97,7 @@ CURIOSITY_RE = re.compile(r"^/(?:curiosidade|fato)(?:@\w+)?(?:\s+(.+))?$", re.IG
 BUZZ_RE = re.compile(r"^/(?:buzz|trending|emalta)(?:@\w+)?\s*$", re.IGNORECASE)
 DISCOVER_RE = re.compile(r"^/(?:descobrir|recommend)(?:@\w+)?\s*$", re.IGNORECASE)
 ASK_RE = re.compile(r"^/ask(?:@\w+)?\s+(.+)$", re.IGNORECASE)
-HELP_RE = re.compile(r"^/(?:help|start)(?:@\w+)?\s*$", re.IGNORECASE)
+HELP_RE = re.compile(r"^/(?:help|start|commands|comandos|ajuda|menu)(?:@\w+)?\s*$", re.IGNORECASE)
 NEXT_TRACK_SHORTCUT_RE = re.compile(
     r"^(?:pr[oó]xima(?:\s+faixa|\s+m[uú]sica)?|next(?:\s+track)?|segue|continua)$",
     re.IGNORECASE,
