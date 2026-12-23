@@ -29,6 +29,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+from ai import reset_circuit_breaker  # noqa: E402
 from security import safe_error_summary  # noqa: E402
 from state import load_state, save_state  # noqa: E402
 from telegram_commands import (  # noqa: E402
@@ -105,6 +106,9 @@ def handle_telegram_update(update):
     if not chat_id:
         print("[webhook_server] TELEGRAM_CHAT_ID não configurado.")
         return False
+
+    # garante que uma falha transitória anterior não trave mensagens interativas no servidor contínuo
+    reset_circuit_breaker()
 
     # 1) Clique em botão inline (callback_query)
     cb = update.get("callback_query")

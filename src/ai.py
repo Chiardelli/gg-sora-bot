@@ -33,9 +33,11 @@ TIMEOUT = (5, 25)  # (connect, read) em segundos
 MAX_ATTEMPTS = 2
 RETRY_BASE_SECONDS = 1.5
 
-# circuit breaker em memória por execução
+# circuit breaker em memória com auto-recuperação após cooldown (essencial em servidor contínuo como Cloud Run)
 _CIRCUIT_BREAKER_THRESHOLD = 2
+_CIRCUIT_BREAKER_COOLDOWN_SEC = 60.0
 _consecutive_failures = 0
+_circuit_opened_at = 0.0
 
 URL_RE = re.compile(r"https?://[^\s<>)\"']+")
 _CACHE_MISS = object()
@@ -105,8 +107,9 @@ MOOD_LABELS = {
 
 
 def reset_circuit_breaker():
-    global _consecutive_failures
+    global _consecutive_failures, _circuit_opened_at
     _consecutive_failures = 0
+    _circuit_opened_at = 0.0
 
 
 def is_enabled():
@@ -151,12 +154,16 @@ def generate_text(
     """Envia prompt (ou `contents` multi-turn) pro Gemini via Session compartilhada.
     Suporta `max_output_tokens` pra economizar cota e `use_search_grounding`
     (Google Search nativo do Gemini, com fallback automático sem tools se rejeitado)."""
-    global _consecutive_failures
+    global _consecutive_failures, _circuit_opened_at
     api_key = os.environ.get("GEMINI_API_KEY")
     if not api_key:
         return None
     if _consecutive_failures >= _CIRCUIT_BREAKER_THRESHOLD:
-        return None
+        if (time.time() - _circuit_opened_at) < _CIRCUIT_BREAKER_COOLDOWN_SEC:
+            return None
+        # cooldown expirado: permite nova tentativa (half-open)
+        _consecutive_failures = 0
+        _circuit_opened_at = 0.0
 
     primary_model = model_override or os.environ.get("GEMINI_MODEL", DEFAULT_MODEL)
     models_to_try = [primary_model]
@@ -175,10 +182,12 @@ def generate_text(
     base_payload = {
         "contents": contents if contents is not None else [{"parts": [{"text": prompt or ""}]}],
         "generationConfig": gen_config,
-        # evita falso positivo ao discutir conceitos "sexy" de K-pop (ex: AOA Miniskirt, Sunmi Full Moon, Trouble Maker)
+        # evita falso positivo ao discutir conceitos "sexy" ou músicas tristes/melancólicas de K-pop
         "safetySettings": [
             {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_ONLY_HIGH"},
             {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_ONLY_HIGH"},
+            {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_ONLY_HIGH"},
+            {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_ONLY_HIGH"},
         ],
     }
     if system_instruction:
@@ -208,9 +217,14 @@ def generate_text(
                 data = resp.json()
                 candidates = data.get("candidates") or []
                 if not candidates:
+                    block_reason = (data.get("promptFeedback") or {}).get("blockReason")
+                    print(f"[ai] resposta sem candidatos (model={model}, blockReason={block_reason})")
                     return None
                 parts = candidates[0].get("content", {}).get("parts", []) or []
                 text = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
+                if not text:
+                    fin = candidates[0].get("finishReason")
+                    print(f"[ai] resposta vazia (model={model}, finishReason={fin})")
                 return text or None
             except requests.exceptions.HTTPError as exc:
                 last_exc = exc
@@ -266,6 +280,8 @@ def generate_text(
             break
 
     _consecutive_failures += 1
+    if _consecutive_failures >= _CIRCUIT_BREAKER_THRESHOLD:
+        _circuit_opened_at = time.time()
     print(f"[ai] erro ao chamar Gemini após {total_attempts} tentativa(s): {safe_error_summary(last_exc)}")
     return None
 
@@ -755,8 +771,17 @@ def generate_mood_playlist(
         prompt,
         temperature=0.75,
         system_instruction=get_system_prompt(),
-        max_output_tokens=1100,
+        max_output_tokens=2048,
     )
+    if not isinstance(data, dict) or not isinstance(data.get("tracks"), list):
+        # fallback com LITE_MODEL caso o modelo principal tenha retornado JSON quebrado ou vazio
+        data = generate_json(
+            prompt,
+            temperature=0.7,
+            system_instruction=get_system_prompt(),
+            model_override=LITE_MODEL,
+            max_output_tokens=2048,
+        )
     if not isinstance(data, dict) or not isinstance(data.get("tracks"), list):
         return None, []
 
