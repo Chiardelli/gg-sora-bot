@@ -72,6 +72,29 @@ def verify_webhook_secret(received_token, expected_secret=None):
     return hmac.compare_digest(str(received_token), str(secret))
 
 
+def _callback_toast(callback_data):
+    """Aviso curto instantâneo exibido no Telegram ao clicar num botão inline."""
+    data = (callback_data or "").strip().lower()
+    if data.startswith("mood:custom"):
+        return "🎨 Me conta a vibe..."
+    if data.startswith("mood:"):
+        return "🎧 Montando sua seleção..."
+    if data.startswith(("album:", "shelf:")):
+        return "💿 Preparando Raio-X..."
+    if data.startswith("feedback:"):
+        return "💖 Anotado!"
+    mapping = {
+        "action:mood": "🎧 Abrindo moods...",
+        "action:coluna": "🎙️ Escrevendo sua coluna...",
+        "action:curiosidade": "✨ Buscando curiosidade...",
+        "action:buzz": "🔥 Vendo o que tá em alta...",
+        "action:selcas": "📸 Buscando selcas novas...",
+        "action:album": "💿 Qual álbum vamos ouvir?",
+        "action:descobrir": "💎 Garimpando grupos novos...",
+    }
+    return mapping.get(data, "✨ Deixa comigo...")
+
+
 def handle_telegram_update(update):
     """Processa um update JSON do Telegram com feedback instantâneo (<150ms)
     e retorna True se uma ação foi executada, False se ignorado."""
@@ -90,8 +113,8 @@ def handle_telegram_update(update):
         cb_chat = cb_msg.get("chat") if isinstance(cb_msg.get("chat"), dict) else {}
         if str(cb_chat.get("id")) != str(chat_id):
             return False
-        # feedback imediato no Telegram: para o spinner e mostra "digitando..."
-        answer_callback_query(cb.get("id"))
+        # feedback imediato no Telegram: para o spinner com aviso e mostra "digitando..."
+        answer_callback_query(cb.get("id"), text=_callback_toast(cb.get("data")))
         send_chat_action("typing")
         with _STATE_LOCK:
             state = load_state()

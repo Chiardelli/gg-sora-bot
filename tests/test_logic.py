@@ -1642,7 +1642,7 @@ def test_webhook_server_gist_sync_and_503_failfast():
          patch.object(webhook_server, "load_state", return_value={}), \
          patch.object(webhook_server, "save_state", side_effect=lambda s: saved_states.append(dict(s))), \
          patch.object(webhook_server, "send_chat_action", side_effect=lambda a="typing": actions.append(a)), \
-         patch.object(webhook_server, "answer_callback_query", side_effect=lambda cid: cb_acks.append(cid)), \
+         patch.object(webhook_server, "answer_callback_query", side_effect=lambda cid, text=None: cb_acks.append((cid, text))), \
          patch.object(webhook_server, "_send_reply", side_effect=lambda r, m: sent_msgs.append((r, m))), \
          patch.object(webhook_server, "_dispatch_command_with_markup", return_value=("Oi!", None)), \
          patch.object(webhook_server, "handle_callback_query", return_value=("Playlist!", None)):
@@ -1658,7 +1658,7 @@ def test_webhook_server_gist_sync_and_503_failfast():
         assert webhook_server.handle_telegram_update({
             "callback_query": {"id": "cb1", "data": "mood:energia", "message": {"chat": {"id": 12345}}}
         }) is True
-        assert cb_acks == ["cb1"] and len(actions) == 2 and sent_msgs[-1][0] == "Playlist!"
+        assert cb_acks and cb_acks[0][0] == "cb1" and cb_acks[0][1] and len(actions) == 2 and sent_msgs[-1][0] == "Playlist!"
 
     # 3) HTTP server real em porta efêmera (GET /health, POST /webhook 401 vs 200)
     srv = webhook_server.ThreadingHTTPServer(("127.0.0.1", 0), webhook_server.SoraWebhookHandler)
