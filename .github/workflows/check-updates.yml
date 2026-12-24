@@ -2,9 +2,9 @@ name: Checar novidades das idols
 
 on:
   schedule:
-    # roda todo início de hora: envia MV/álbum na hora (plantão) e acumula o
-    # resto pras Edições Diárias (almoço às 12h e noite às 20h BRT).
-    - cron: "0 * * * *"
+    # roda toda hora no minuto 05 (evita o congestionamento global do minuto 00 no GitHub Actions):
+    # envia MV/álbum na hora (plantão) e entrega as Edições Diárias às ~12h05 e ~20h05 BRT.
+    - cron: "5 * * * *"
   workflow_dispatch:
     inputs:
       force_edition:

@@ -259,9 +259,12 @@ def _determine_edition_slot(settings, state, now_dt=None):
             slot_name = "noite" if hours[0] >= 17 else "almoco"
     else:
         lunch_h, evening_h = hours[0], hours[-1]
+        # janela real do almoço: até 3h depois de lunch_h (ex: 12h–14h59);
+        # evita mandar "Edição do Almoço" às 16h! O que chegar à tarde acumula pra noite (20h).
+        lunch_cutoff = min(lunch_h + 3, evening_h)
         if now.hour >= evening_h:
             slot_name = "noite"
-        elif now.hour >= lunch_h:
+        elif lunch_h <= now.hour < lunch_cutoff:
             slot_name = "almoco"
 
     if not slot_name:

@@ -1748,7 +1748,22 @@ def test_webhook_server_gist_sync_and_503_failfast():
         assert state_mod._save_to_gist({"ok": 1}, "abc123", "ghp_fake") is True
         assert gist_sess.patch.call_count == 1
 
-    print("webhook server (HTTP + 401/200 + typing) + 503 fail-fast + Gist state sync OK")
+    # 6) Janela real do Almoço (12h–14h59, nunca 16h!) + Noite (20h+)
+    brt = timezone(timedelta(hours=-3))
+    cfg_hours = {"timezone": "America/Sao_Paulo", "edition_hours": [12, 20]}
+    assert main_mod._determine_edition_slot(cfg_hours, {}, now_dt=datetime(2026, 12, 24, 12, 5, tzinfo=brt))[1] == "almoco"
+    assert main_mod._determine_edition_slot(cfg_hours, {}, now_dt=datetime(2026, 12, 24, 16, 0, tzinfo=brt)) is None
+    assert main_mod._determine_edition_slot(cfg_hours, {}, now_dt=datetime(2026, 12, 24, 20, 5, tzinfo=brt))[1] == "noite"
+
+    # 7) /buzz usa manchetes reais ao vivo (sem google_search grounding instável)
+    with patch.dict(os.environ, {"GEMINI_API_KEY": "fake"}), \
+         patch.object(ai, "_fetch_live_gg_buzz_headlines", return_value=["- IVE announces comeback (Thu, 24 Dec 2026)"]), \
+         patch.object(ai, "generate_text", return_value="🔥 <b>Em alta na bolha GG</b>\n\n• <b>IVE</b> agitou a cena!") as mock_gt:
+        buzz_out = ai.generate_gg_twitter_buzz(favorite_groups=["IVE"])
+        assert buzz_out and "IVE" in buzz_out
+        assert mock_gt.call_args.kwargs.get("use_search_grounding") in (None, False)
+
+    print("webhook server (HTTP + 401/200 + typing) + 503 fail-fast + Gist state sync + edition window + buzz OK")
 
 
 def run_all():

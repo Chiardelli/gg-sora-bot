@@ -599,22 +599,145 @@ def compose_daily_edition(items, period="noite", date_label="", max_items=5):
     return cleaned
 
 
+def _fetch_live_gg_buzz_headlines(favorite_groups=None, muted_groups=None):
+    """Coleta em paralelo o que está BOMBANDO AGORA na bolha de girl groups:
+    1. Reddit `r/kpop/hot` e `r/kpopthoughts/hot` (espelho em tempo real do K-pop Twitter/X:
+       teasers, stages virais, discussões quentes e lançamentos do dia);
+    2. Busca ao vivo DuckDuckGo focada em buzz/viral de girl groups no X/Twitter;
+    3. Google News RSS (últimos 2 dias) para anúncios e charts.
+    Tudo filtrado deterministicamente contra boy groups, silenciados e fofoca tosca."""
+    from concurrent.futures import ThreadPoolExecutor
+    import xml.etree.ElementTree as ET
+    from gg_filter import should_reject_item
+
+    muted_norm = {m.strip().lower() for m in (muted_groups or [])}
+    headers = {"User-Agent": "Mozilla/5.0 (compatible; SoraKpopBot/3.0)"}
+
+    def _keep(title):
+        t = (title or "").strip()
+        if not t or len(t) < 8:
+            return False
+        if should_reject_item("", t, ""):
+            return False
+        if any(m and m in t.lower() for m in muted_norm):
+            return False
+        return True
+
+    def _from_reddit(sub, tag):
+        out = []
+        try:
+            url = f"https://www.reddit.com/r/{sub}/hot/.rss?limit=15"
+            resp = get_http_session().get(url, headers=headers, timeout=(4, 7))
+            if resp.status_code != 200 or not resp.content:
+                return []
+            root = ET.fromstring(resp.content)
+            ns = {"atom": "http://www.w3.org/2005/Atom"}
+            for entry in root.findall("atom:entry", ns)[:15]:
+                title = (entry.findtext("atom:title", default="", namespaces=ns) or "").strip()
+                if _keep(title):
+                    out.append(f"[{tag}] {title}")
+                if len(out) >= 6:
+                    break
+        except Exception:
+            pass
+        return out
+
+    def _from_ddg_twitter_buzz():
+        out = []
+        try:
+            q = "kpop girl group trending OR viral OR stage twitter OR x.com"
+            resp = get_http_session().post(
+                "https://html.duckduckgo.com/html/",
+                data={"q": q, "df": "w"},
+                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+                timeout=(4, 7),
+            )
+            if resp.status_code != 200 or not resp.text:
+                return []
+            for m in re.finditer(r'class="result__a"[^>]*>(.*?)</a>', resp.text, re.DOTALL):
+                raw_t = html.unescape(re.sub(r"<[^>]+>", "", m.group(1))).strip()
+                if _keep(raw_t):
+                    out.append(f"[X/Web] {raw_t}")
+                if len(out) >= 5:
+                    break
+        except Exception:
+            pass
+        return out
+
+    def _from_gnews():
+        out = []
+        queries = ["kpop girl group comeback OR debut OR viral OR stage when:2d"]
+        if favorite_groups:
+            fav_q = " OR ".join(f'"{g}"' for g in list(favorite_groups)[:4])
+            queries.insert(0, f"({fav_q}) kpop when:2d")
+        for q in queries:
+            try:
+                url = (
+                    "https://news.google.com/rss/search?"
+                    f"q={quote_plus(q)}&hl=en-US&gl=US&ceid=US:en"
+                )
+                resp = get_http_session().get(url, headers=headers, timeout=(4, 7))
+                if resp.status_code != 200 or not resp.content:
+                    continue
+                root = ET.fromstring(resp.content)
+                for item in root.findall(".//item")[:8]:
+                    title = (item.findtext("title") or "").strip()
+                    if _keep(title):
+                        out.append(f"[News] {title}")
+                    if len(out) >= 6:
+                        break
+            except Exception:
+                continue
+        return out
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futs = [
+            pool.submit(_from_reddit, "kpop", "r/kpop hot"),
+            pool.submit(_from_reddit, "kpopthoughts", "Discussão GG"),
+            pool.submit(_from_ddg_twitter_buzz),
+            pool.submit(_from_gnews),
+        ]
+        combined = []
+        seen = set()
+        for fut in futs:
+            try:
+                for line in fut.result(timeout=9):
+                    key = line.lower()
+                    if key not in seen:
+                        seen.add(key)
+                        combined.append(f"- {line}")
+            except Exception:
+                continue
+    return combined[:16]
+
+
 def generate_gg_twitter_buzz(favorite_groups=None, muted_groups=None):
-    """Usa Gemini + Google Search Grounding pra pesquisar o que está em alta
-    HOJE na bolha de girl groups (Twitter/X, Reddit, charts, performances virais)
-    — estritamente girl groups e zero fofoca tosca coreana."""
+    """Pesquisa ao vivo (Google News RSS + Gemini) o que está em alta HOJE na bolha
+    de girl groups e solistas femininas — estritamente girl groups e zero fofoca tosca."""
     if not is_enabled():
         return None
 
     favs = ", ".join(favorite_groups or []) or "(todos os girl groups)"
     muted = ", ".join(muted_groups or []) or "(nenhum)"
+    live_headlines = _fetch_live_gg_buzz_headlines(
+        favorite_groups=favorite_groups,
+        muted_groups=muted_groups,
+    )
+    headlines_block = (
+        "MANCHETES REAIS DE HOJE / ÚLTIMOS 3 DIAS (baseie-se nelas!):\n"
+        + "\n".join(live_headlines)
+        + "\n\n"
+        if live_headlines
+        else ""
+    )
 
     prompt = (
-        "Pesquise o que está em alta HOJE ou nos últimos 2 dias especificamente na bolha "
-        "de GIRL GROUPS de K-pop (no X/Twitter, Reddit r/kpop, lançamentos, comebacks, "
-        "performances virais, anúncios legais de grupos femininos).\n\n"
+        f"{headlines_block}"
+        "Resuma o que está em alta HOJE ou nos últimos dias especificamente na bolha "
+        "de GIRL GROUPS e SOLISTAS FEMININAS de K-pop (lançamentos, comebacks, debuts, "
+        "performances virais, charts e anúncios legais de grupos femininos).\n\n"
         "REGRAS RÍGIDAS:\n"
-        "- ESTRITAMENTE GIRL GROUPS (ZERO boy groups, ZERO solistas masculinos).\n"
+        "- ESTRITAMENTE GIRL GROUPS E SOLISTAS FEMININAS (ZERO boy groups, ZERO solistas masculinos).\n"
         f"- NÃO fale sobre grupos silenciados: {muted}.\n"
         "- ZERO fofoca tosca coreana (nada de 'netizens criticaram', 'brand reputation', rumor de namoro).\n"
         f"- Se houver algo em alta envolvendo os favoritos da usuária ({favs}), priorize!\n"
@@ -628,9 +751,16 @@ def generate_gg_twitter_buzz(favorite_groups=None, muted_groups=None):
         prompt,
         temperature=0.5,
         system_instruction=get_system_prompt(),
-        max_output_tokens=850,
-        use_search_grounding=True,
+        max_output_tokens=2048,
     )
+    if not text:
+        text = generate_text(
+            prompt,
+            temperature=0.5,
+            system_instruction=get_system_prompt(),
+            model_override=LITE_MODEL,
+            max_output_tokens=2048,
+        )
     return sanitize_telegram_html_strict(text, allowed_urls=set()) if text else None
 
 
