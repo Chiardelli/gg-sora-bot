@@ -58,6 +58,20 @@ _LOCAL_PERSONA_PATH = os.path.join(
 _LAST_LOGGED_PERSONA_SOURCE = None
 
 
+def get_persona_source():
+    """Retorna apenas a origem da persona ativa (seguro pra exibir em /status)."""
+    if (os.getenv("SORA_CUSTOM_PROMPT") or "").strip():
+        return "SORA_CUSTOM_PROMPT (secret/env)"
+    try:
+        if os.path.isfile(_LOCAL_PERSONA_PATH):
+            with open(_LOCAL_PERSONA_PATH, "r", encoding="utf-8") as f:
+                if f.read().strip():
+                    return "config/persona_local.txt"
+    except OSError:
+        pass
+    return "DEFAULT_SORA_SYSTEM_PROMPT"
+
+
 def get_system_prompt():
     """Retorna o prompt de persona da Sora com prioridade:
     1. Variável/Secret `SORA_CUSTOM_PROMPT` (ideal para GitHub Actions privado);
@@ -1035,16 +1049,107 @@ def generate_group_discovery(favorite_groups=None, muted_groups=None, taste_prof
     return "\n\n".join(sections)
 
 
+def _fetch_album_tracklist_context(album_name):
+    """Consulta a API pública do iTunes (Search + Lookup) pra pegar a tracklist
+    numerada real de um álbum (inclusive lançamentos de 2025/2026 como IVE EMPATHY)."""
+    if not album_name:
+        return ""
+    sess = get_http_session()
+    try:
+        r = sess.get(
+            "https://itunes.apple.com/search",
+            params={"term": album_name, "entity": "album", "limit": 5},
+            timeout=(4, 7),
+        )
+        if r.status_code != 200:
+            return ""
+        results = r.json().get("results") or []
+        if not results:
+            return ""
+        best = results[0]
+        coll_id = best.get("collectionId")
+        artist = best.get("artistName") or ""
+        coll_name = best.get("collectionName") or album_name
+        rel_date = (best.get("releaseDate") or "")[:10]
+        if not coll_id:
+            return ""
+        r2 = sess.get(
+            "https://itunes.apple.com/lookup",
+            params={"id": coll_id, "entity": "song"},
+            timeout=(4, 7),
+        )
+        if r2.status_code != 200:
+            return ""
+        tracks = [
+            it for it in (r2.json().get("results") or [])
+            if it.get("wrapperType") == "track" and it.get("trackName")
+        ]
+        if not tracks:
+            return ""
+        tracks.sort(key=lambda t: (int(t.get("discNumber") or 1), int(t.get("trackNumber") or 0)))
+        lines = [f"TRACKLIST REAL NO ITUNES — {artist} • {coll_name} ({rel_date}):"]
+        for i, tr in enumerate(tracks[:20], 1):
+            lines.append(f"  Faixa {i}: {tr.get('trackName')}")
+        return "\n".join(lines) + "\n\n"
+    except Exception:
+        return ""
+
+
+def _fetch_wikipedia_music_context(query):
+    """Busca resumo factual na Wikipedia (nunca sofre bloqueio em Cloud Run) para
+    enriquecer o Raio-X com produtores, bastidores, conceito e coreografia."""
+    q = (query or "").strip()[:120]
+    if not q:
+        return ""
+    sess = get_http_session()
+    headers = {"User-Agent": "SoraKpopBot/3.0 (https://github.com/Chiardelli/gg-sora-bot)"}
+    try:
+        sr = sess.get(
+            "https://en.wikipedia.org/w/api.php",
+            params={"action": "query", "list": "search", "srsearch": f"{q} kpop", "srlimit": 2, "format": "json"},
+            headers=headers,
+            timeout=(4, 7),
+        )
+        if sr.status_code != 200:
+            return ""
+        hits = (sr.json().get("query") or {}).get("search") or []
+        if not hits:
+            return ""
+        title = hits[0].get("title") or ""
+        ext = sess.get(
+            "https://en.wikipedia.org/w/api.php",
+            params={"action": "query", "prop": "extracts", "exintro": 1, "explaintext": 1, "titles": title, "format": "json"},
+            headers=headers,
+            timeout=(4, 7),
+        )
+        if ext.status_code != 200:
+            return ""
+        pages = (ext.json().get("query") or {}).get("pages") or {}
+        for p in pages.values():
+            summary = (p.get("extract") or "").strip()
+            if summary:
+                return f"CONTEXTO REAL DA WIKIPEDIA ({title}):\n{summary[:1100]}\n\n"
+    except Exception:
+        return ""
+    return ""
+
+
 def generate_album_track_deep_dive(album_name, track_number=1, focus=None):
     """Faz o Raio-X aprofundado de uma faixa específica de um álbum de girl
     group / solista feminina: quem compôs e produziu, o que foi feito no
-    instrumental/arranjo, bastidores da era e significado + trechos traduzidos
-    da letra. Usa Google Search Grounding pra precisão nos créditos e tracklist."""
+    instrumental/arranjo, bastidores da era, significado + trechos traduzidos
+    da letra e coreografia/síntese conceitual. Busca tracklist no iTunes e
+    contexto real na Wikipedia."""
     if not album_name or not is_enabled():
         return None
 
+    tracklist_ctx = _fetch_album_tracklist_context(album_name)
+    wiki_ctx = _fetch_wikipedia_music_context(album_name)
+    real_ctx = tracklist_ctx + wiki_ctx
+
     if focus == "instrumental":
         prompt = (
+            f"{real_ctx}"
             f'Aprofunde a análise do INSTRUMENTAL, ARRANJO e PRODUÇÃO MUSICAL da Faixa {track_number} '
             f'do álbum "{album_name}".\n\n'
             "Explique com riqueza e clareza (sem jargão inacessível):\n"
@@ -1057,6 +1162,7 @@ def generate_album_track_deep_dive(album_name, track_number=1, focus=None):
         )
     elif focus == "lyrics":
         prompt = (
+            f"{real_ctx}"
             f'Aprofunde a análise da LETRA e TRADUÇÃO da Faixa {track_number} do álbum "{album_name}".\n\n'
             "- Explique a mensagem central, metáforas, subtexto emocional e contraste com a melodia;\n"
             "- Traga de 3 a 4 trechos marcantes no formato limpo pro Telegram:\n"
@@ -1065,12 +1171,28 @@ def generate_album_track_deep_dive(album_name, track_number=1, focus=None):
             "- Formato HTML do Telegram (apenas <b> e <i>, sem Markdown e sem tabelas). "
             f"Comece com 📖 <b>Raio-X da Letra • {html.escape(album_name, quote=False)} (Faixa {track_number})</b>."
         )
+    elif focus == "choreo":
+        prompt = (
+            f"{real_ctx}"
+            f'Aprofunde a análise da COREOGRAFIA, PERFORMANCE e CONEXÃO CONCEITUAL da Faixa {track_number} '
+            f'do álbum "{album_name}".\n\n'
+            "Explique com riqueza e honestidade:\n"
+            "- Por que a coreografia (ou encenação de palco) foi construída desse jeito: gestos-assinatura, "
+            "formações, uso do espaço, dinâmica de câmera ou eventuais mudanças entre versão original e TV;\n"
+            "- Se for uma b-side sem coreografia oficial conhecida, diga isso com sinceridade e analise a "
+            "entrega vocal/cênica e o papel conceitual dela no álbum (NUNCA invente passos que não existem!);\n"
+            "- Como <b>letra + música/instrumental + coreografia/visual</b> conversam juntas para transmitir "
+            "a emoção e a mensagem central da faixa.\n"
+            "- Formato HTML do Telegram (apenas <b> e <i>, sem Markdown e sem tabelas). "
+            f"Comece com 💃 <b>Coreografia & Conceito • {html.escape(album_name, quote=False)} (Faixa {track_number})</b>."
+        )
     else:
         prompt = (
+            f"{real_ctx}"
             f'A usuária está explorando faixa a faixa o álbum "{album_name}" e quer um Raio-X '
             f"PROFUNDO e detalhado da <b>Faixa {track_number}</b> (NÃO faça um resumo raso do álbum inteiro — "
             f"foque exclusivamente na Faixa {track_number}, com profundidade de análise musical).\n\n"
-            "Pesquise a tracklist real do álbum. Se esse álbum tiver menos faixas que "
+            "Use a tracklist real acima (se fornecida). Se esse álbum tiver menos faixas que "
             f"{track_number}, avise com calma que chegamos ao fim do disco e sugira um "
             "próximo álbum de girl group / solista feminina que valha a pena explorar.\n\n"
             "Entregue a análise em HTML do Telegram (apenas <b> e <i> — sem Markdown, sem tabelas, sem links):\n"
@@ -1091,17 +1213,30 @@ def generate_album_track_deep_dive(album_name, track_number=1, focus=None):
             "• Traga de 3 a 4 trechos-chave no formato:\n"
             "  <i>Trecho original (romanizado ou inglês)</i>\n"
             "  → Tradução em português + breve explicação do sentido no contexto.\n\n"
+            "💃 <b>Coreografia & O Que Tudo Quer Transmitir</b>\n"
+            "• Se a faixa tiver coreografia/palco marcante, explique por que os movimentos/formações foram "
+            "pensados daquele jeito (e curiosidades/mudanças se houver). Se for b-side sem coreo oficial, "
+            "comente honestamente a entrega de palco/estética sem inventar.\n"
+            "• Conecte tudo em 2–3 frases: como <b>letra + instrumental + coreografia/visual</b> se unem "
+            "pra passar a mensagem final da faixa.\n\n"
             "Feche dizendo de forma natural qual é a próxima faixa (ou se há mais faixas) e perguntando o que "
-            "ela quer fazer agora (avançar, detalhar o instrumental ou comentar algum trecho)."
+            "ela quer fazer agora (avançar, detalhar o instrumental, a letra ou a coreografia)."
         )
 
     text = generate_text(
         prompt,
         temperature=0.45,
         system_instruction=get_system_prompt(),
-        max_output_tokens=2000,
-        use_search_grounding=True,
+        max_output_tokens=2800,
     )
+    if not text:
+        text = generate_text(
+            prompt,
+            temperature=0.45,
+            system_instruction=get_system_prompt(),
+            model_override=LITE_MODEL,
+            max_output_tokens=2800,
+        )
     return sanitize_telegram_html_strict(text, allowed_urls=set()) if text else None
 
 
@@ -1110,25 +1245,36 @@ def generate_song_deep_dive(song_query):
     if not song_query or not is_enabled():
         return None
 
+    wiki_ctx = _fetch_wikipedia_music_context(song_query)
+
     prompt = (
+        f"{wiki_ctx}"
         f'Faça um Raio-X PROFUNDO e detalhado da música "{song_query}" (processo criativo, '
-        "compositores/produtores reais, análise do instrumental/arranjo/vocais, história da era "
-        "e significado + 3 a 4 trechos traduzidos da letra com contexto).\n\n"
+        "compositores/produtores reais, análise do instrumental/arranjo/vocais, história da era, "
+        "significado + 3 a 4 trechos traduzidos da letra e coreografia/síntese conceitual).\n\n"
         "Estruture em HTML do Telegram (apenas <b> e <i> — sem Markdown, sem tabelas, sem links):\n"
         "💿 <b>Raio-X • [Grupo/Artista — Nome da Música]</b>\n\n"
         "🎼 <b>Processo Criativo & Produção</b> (créditos reais + outros hits desse time)\n"
         "🎹 <b>Instrumental, Arranjo & Vocais</b> (instrumentos/synths, estrutura, dinâmica vocal)\n"
         "✨ <b>História & Contexto da Era</b> (bastidores reais e impacto)\n"
-        "📖 <b>Significado & Trechos da Letra</b> (mensagem central + 3 a 4 trechos romanizado/inglês → tradução + sentido)\n\n"
-        "Feche de forma tranquila convidando ela a perguntar sobre algum detalhe do instrumental ou ir pro álbum inteiro."
+        "📖 <b>Significado & Trechos da Letra</b> (mensagem central + 3 a 4 trechos romanizado/inglês → tradução + sentido)\n"
+        "💃 <b>Coreografia & O Que Tudo Quer Transmitir</b> (por que a coreografia/performance foi montada assim — sem inventar se não houver coreo oficial — e como letra + música + coreo trabalham juntas pra passar a mensagem)\n\n"
+        "Feche de forma tranquila convidando ela a perguntar sobre algum detalhe do instrumental, da coreo ou ir pro álbum inteiro."
     )
     text = generate_text(
         prompt,
         temperature=0.45,
         system_instruction=get_system_prompt(),
-        max_output_tokens=2000,
-        use_search_grounding=True,
+        max_output_tokens=2800,
     )
+    if not text:
+        text = generate_text(
+            prompt,
+            temperature=0.45,
+            system_instruction=get_system_prompt(),
+            model_override=LITE_MODEL,
+            max_output_tokens=2800,
+        )
     return sanitize_telegram_html_strict(text, allowed_urls=set()) if text else None
 
 

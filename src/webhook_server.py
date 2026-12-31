@@ -19,6 +19,7 @@ Variáveis de ambiente esperadas:
 - STATE_GIST_ID + STATE_GIST_TOKEN (opcional — sincroniza state.json com o GitHub Actions)
 - PORT                      (padrão: 8080)
 """
+from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hmac
 import json
@@ -45,6 +46,26 @@ from telegram_notify import (  # noqa: E402
 
 MAX_BODY_BYTES = 256 * 1024  # 256 KB
 _STATE_LOCK = threading.Lock()
+_SEEN_UPDATES_LOCK = threading.Lock()
+_SEEN_UPDATE_IDS = set()
+_SEEN_UPDATE_ORDER = deque(maxlen=500)
+
+
+def _mark_update_seen(update_id):
+    """Registra `update_id` antes do processamento. Retorna False se já foi visto
+    (ex: retry automático do Telegram quando uma busca agêntica leva >5s), evitando
+    respostas duplicadas."""
+    if update_id is None:
+        return True
+    with _SEEN_UPDATES_LOCK:
+        if update_id in _SEEN_UPDATE_IDS:
+            return False
+        if len(_SEEN_UPDATE_ORDER) == _SEEN_UPDATE_ORDER.maxlen:
+            oldest = _SEEN_UPDATE_ORDER.popleft()
+            _SEEN_UPDATE_IDS.discard(oldest)
+        _SEEN_UPDATE_ORDER.append(update_id)
+        _SEEN_UPDATE_IDS.add(update_id)
+        return True
 
 
 def _send_reply(reply, markup):
@@ -100,6 +121,9 @@ def handle_telegram_update(update):
     """Processa um update JSON do Telegram com feedback instantâneo (<150ms)
     e retorna True se uma ação foi executada, False se ignorado."""
     if not isinstance(update, dict):
+        return False
+
+    if not _mark_update_seen(update.get("update_id")):
         return False
 
     chat_id = (os.environ.get("TELEGRAM_CHAT_ID") or "").strip()

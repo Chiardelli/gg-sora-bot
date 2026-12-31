@@ -85,6 +85,52 @@ def _save_to_gist(state, gist_id, token):
         return False
 
 
+def is_gist_sync_enabled():
+    gist_id = (os.environ.get("STATE_GIST_ID") or "").strip()
+    token = (os.environ.get("STATE_GIST_TOKEN") or os.environ.get("GITHUB_TOKEN") or "").strip()
+    return bool(gist_id and token)
+
+
+def load_gist_text(filename):
+    """Lê um arquivo texto arbitrário (ex: `groups_bot.yaml`) do Gist privado."""
+    gist_id = (os.environ.get("STATE_GIST_ID") or "").strip()
+    token = (os.environ.get("STATE_GIST_TOKEN") or os.environ.get("GITHUB_TOKEN") or "").strip()
+    if not (gist_id and token):
+        return None
+    url = f"https://api.github.com/gists/{gist_id}"
+    try:
+        resp = get_http_session().get(url, headers=_gist_headers(token), timeout=_GIST_TIMEOUT)
+        if resp.status_code != 200:
+            return None
+        files = resp.json().get("files") or {}
+        entry = files.get(filename)
+        if not entry:
+            return ""
+        return str(entry.get("content") or "")
+    except Exception:
+        return None
+
+
+def save_gist_text(filename, content):
+    """Salva/atualiza um arquivo texto (ex: `groups_bot.yaml`) no Gist privado."""
+    gist_id = (os.environ.get("STATE_GIST_ID") or "").strip()
+    token = (os.environ.get("STATE_GIST_TOKEN") or os.environ.get("GITHUB_TOKEN") or "").strip()
+    if not (gist_id and token):
+        return False
+    url = f"https://api.github.com/gists/{gist_id}"
+    payload = {"files": {filename: {"content": content or "{}\n"}}}
+    try:
+        resp = get_http_session().patch(
+            url,
+            headers=_gist_headers(token),
+            json=payload,
+            timeout=_GIST_TIMEOUT,
+        )
+        return resp.status_code == 200
+    except Exception:
+        return False
+
+
 def load_state(path=_DEFAULT_STATE_PATH):
     gist_id, token = _gist_config(path)
     if gist_id and token:

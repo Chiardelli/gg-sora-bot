@@ -26,10 +26,10 @@ from models import normalize_group_name, stable_item_id
 from security import fetch_bounded_bytes, is_safe_http_url, safe_error_summary
 
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (compatible; SoraKpopBot/3.0; +https://github.com/Chiardelli/gg-sora-bot)"
+    "User-Agent": "python:sora-kpop-bot:v3.0 (by /u/sora_gg_bot)"
 }
 TIMEOUT = (5, 10)
-MAX_SELCA_AGE_DAYS = 2
+MAX_SELCA_AGE_DAYS = 4
 SEEN_MAX_AGE_DAYS = 14
 
 # Mapeamento automático de girl groups/solistas -> subreddit oficial de fãs
@@ -113,8 +113,6 @@ def is_fresh_selca_post(title, published_ts=0.0, today_date=None):
     """Valida se o post é uma atualização/selca/Bubble NOVA (não throwback nem lixo)."""
     if not title or _REJECT_POST_RE.search(title):
         return False
-    if not _ACCEPT_SNS_RE.search(title):
-        return False
 
     ref_today = today_date if today_date is not None else datetime.now(timezone(timedelta(hours=-3))).date()
 
@@ -124,8 +122,11 @@ def is_fresh_selca_post(title, published_ts=0.0, today_date=None):
         delta = (ref_today - title_date).days
         if delta > MAX_SELCA_AGE_DAYS or delta < -1:
             return False
+    elif not _ACCEPT_SNS_RE.search(title):
+        # sem data YYMMDD no título, só aceita se mencionar explicitamente SNS/selca/Bubble/Weverse
+        return False
 
-    # 2) Valida também data de publicação no RSS (<= 48h)
+    # 2) Valida também data de publicação no feed (<= MAX_SELCA_AGE_DAYS)
     if published_ts:
         age_sec = time.time() - published_ts
         if age_sec > MAX_SELCA_AGE_DAYS * 86400:
@@ -196,7 +197,101 @@ def _resolve_subreddits(favorite_groups, muted_set, group_filter=None):
     return pairs[:8]
 
 
+def _extract_json_post_image(post):
+    """Extrai imagem em alta resolução de um post JSON do Reddit — suporta
+    imagem direta (`i.redd.it`), galerias (`media_metadata`) e `preview`."""
+    for key in ("url_overridden_by_dest", "url"):
+        u = (post.get(key) or "").strip()
+        if re.match(r"^https://(?:i\.redd\.it|i\.imgur\.com)/.+\.(?:jpg|jpeg|png|webp)(?:\?.*)?$", u, re.IGNORECASE):
+            if is_safe_http_url(u):
+                return u
+
+    # Galerias do Reddit (a maioria dos dumps de Instagram/Bubble usa reddit.com/gallery/...)
+    media_meta = post.get("media_metadata")
+    if isinstance(media_meta, dict):
+        order = [
+            it.get("media_id")
+            for it in ((post.get("gallery_data") or {}).get("items") or [])
+            if isinstance(it, dict) and it.get("media_id")
+        ]
+        keys = order or list(media_meta.keys())
+        for mid in keys:
+            meta = media_meta.get(mid)
+            if not isinstance(meta, dict) or meta.get("status") != "valid":
+                continue
+            src = meta.get("s") if isinstance(meta.get("s"), dict) else {}
+            raw_u = html.unescape(str(src.get("u") or src.get("gif") or "")).strip()
+            if raw_u and is_safe_http_url(raw_u):
+                return raw_u
+
+    # Fallback: preview.images[0].source.url
+    preview = post.get("preview")
+    if isinstance(preview, dict):
+        imgs = preview.get("images") or []
+        if imgs and isinstance(imgs[0], dict):
+            raw_u = html.unescape(str(((imgs[0].get("source") or {}).get("url") or ""))).strip()
+            if raw_u and is_safe_http_url(raw_u):
+                return raw_u
+    return ""
+
+
+def _fetch_subreddit_selcas_json(group_name, subreddit, today_date=None):
+    import json as _json
+
+    url = f"https://www.reddit.com/r/{subreddit}/new.json?limit=25&raw_json=1"
+    raw = fetch_bounded_bytes(url, headers=HEADERS, timeout=TIMEOUT)
+    if not raw:
+        return None
+    try:
+        data = _json.loads(raw.decode("utf-8"))
+    except Exception:
+        return None
+
+    children = ((data.get("data") or {}).get("children") or []) if isinstance(data, dict) else []
+    out = []
+    for child in children:
+        post = (child.get("data") or {}) if isinstance(child, dict) else {}
+        if post.get("over_18") or post.get("stickied"):
+            continue
+        title = (post.get("title") or "").strip()
+        permalink = post.get("permalink") or ""
+        link = f"https://www.reddit.com{permalink}" if permalink else (post.get("url") or "")
+        pub_ts = float(post.get("created_utc") or 0.0)
+
+        if not is_fresh_selca_post(title, published_ts=pub_ts, today_date=today_date):
+            continue
+
+        snippet = _clean_text(post.get("selftext") or "")
+        if should_reject_item(group_name, title, snippet, allow_if_favorite=True):
+            continue
+
+        image_url = _extract_json_post_image(post)
+        is_bubble = bool(_BUBBLE_OR_FUN_RE.search(title))
+        if not image_url and not is_bubble:
+            continue
+
+        out.append(
+            {
+                "id": stable_item_id("selca", link or title),
+                "group": group_name,
+                "subreddit": subreddit,
+                "title": title,
+                "snippet": snippet,
+                "image_url": image_url,
+                "kind": "bubble" if is_bubble else "selca",
+                "published_ts": pub_ts or time.time(),
+            }
+        )
+    return out
+
+
 def _fetch_subreddit_selcas(group_name, subreddit, today_date=None):
+    # 1) Tenta JSON oficial do Reddit (extrai galerias multi-foto de Instagram/Bubble!)
+    json_items = _fetch_subreddit_selcas_json(group_name, subreddit, today_date=today_date)
+    if json_items is not None:
+        return json_items
+
+    # 2) Fallback RSS (compatível com proxies/caches/testes)
     url = f"https://www.reddit.com/r/{subreddit}/new/.rss"
     raw = fetch_bounded_bytes(url, headers=HEADERS, timeout=TIMEOUT)
     if not raw:
@@ -204,7 +299,7 @@ def _fetch_subreddit_selcas(group_name, subreddit, today_date=None):
 
     parsed = feedparser.parse(raw)
     out = []
-    for entry in (parsed.entries or [])[:15]:
+    for entry in (parsed.entries or [])[:20]:
         title = (entry.get("title") or "").strip()
         link = (entry.get("link") or "").strip()
         pub_parsed = entry.get("published_parsed") or entry.get("updated_parsed")

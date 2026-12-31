@@ -375,23 +375,36 @@ def _tool_search_web_kpop(query):
     except Exception as exc:
         print(f"[agent] aviso busca web DDG: {safe_error_summary(exc)}")
 
-    # 2) Complementa com Google News RSS (ótimo pra lançamentos e debuts do ano atual)
-    if len(results) < 5:
+    # 2) Complementa com Google News RSS (ótimo pra lançamentos e debuts do ano atual, com data real!)
+    if len(results) < 6:
         try:
             rss_url = f"https://news.google.com/rss/search?q={quote(q)}&hl=en-US&gl=US&ceid=US:en"
             raw_rss = fetch_bounded_bytes(rss_url, headers=headers, timeout=(5, 8))
             if raw_rss:
                 feed = feedparser.parse(raw_rss)
-                for e in (feed.entries or [])[:8]:
+                for e in (feed.entries or [])[:10]:
                     title = (e.get("title") or "").strip()
+                    pub = (e.get("published") or "").strip()[:16]
                     snip = html.unescape(_HTML_TAG_RE.sub(" ", e.get("summary") or ""))[:220].strip()
                     if not title or should_reject_item("", title, snip):
                         continue
-                    results.append({"source": "google_news", "title": title, "snippet": snip})
+                    results.append({"source": "google_news", "date": pub, "title": title, "snippet": snip})
                     if len(results) >= 8:
                         break
         except Exception as exc:
             print(f"[agent] aviso busca Google News: {safe_error_summary(exc)}")
+
+    # 3) Complementa com Wikipedia API (nunca sofre bloqueio em Cloud Run — ótima pra listas de debuts 2025/2026)
+    if len(results) < 4:
+        wiki = _tool_search_wikipedia_kpop(q)
+        if isinstance(wiki, dict) and wiki.get("summary"):
+            results.append(
+                {
+                    "source": "wikipedia",
+                    "title": wiki.get("title") or q,
+                    "snippet": wiki["summary"][:400],
+                }
+            )
 
     return {"results": results[:8]}
 
@@ -515,7 +528,9 @@ def run_sora_agent(
         f"{get_system_prompt()}\n\n"
         f"DATA DE HOJE: {today_label} (ano atual: {now_brt.year}). Quando a usuária perguntar sobre "
         f"'recentemente', 'esse ano' ou 'novos debuts', busque especificamente por {now_brt.year} e "
-        f"{now_brt.year - 1}, NÃO pare em 2024!\n\n"
+        f"{now_brt.year - 1} usando `search_web_kpop` — NUNCA apresente grupos de 2024 (como ILLIT, "
+        f"MEOVV, UNIS, VVUP, BABYMONSTER) como 'debuts novos' nem cite boy groups/grupos que você "
+        f"não tenha certeza absoluta de que são girl groups!\n\n"
         "AUTONOMIA & FERRAMENTAS:\n"
         "- Você tem acesso a ferramentas reais (catálogo Apple Music/iTunes, Wikipedia, notícias "
         "recentes do Radar/Google News, memória de gosto e lista de favoritos/silenciados).\n"

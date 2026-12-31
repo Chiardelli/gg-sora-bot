@@ -5,6 +5,7 @@ import os
 import yaml
 
 from models import normalize_group_name
+from state import is_gist_sync_enabled, load_gist_text
 
 CURATED_GROUPS_PATH = "config/groups.yaml"
 BOT_GROUPS_PATH = "config/groups_bot.yaml"
@@ -25,6 +26,18 @@ DEFAULT_SETTINGS = {
 
 
 def _read_yaml(path):
+    if path.replace("\\", "/").lstrip("./") == BOT_GROUPS_PATH and is_gist_sync_enabled():
+        remote_yaml = load_gist_text("groups_bot.yaml")
+        if remote_yaml is not None:
+            try:
+                parsed = yaml.safe_load(remote_yaml) or {}
+                if isinstance(parsed, dict):
+                    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+                    with open(path, "w", encoding="utf-8") as f:
+                        f.write(remote_yaml)
+                    return parsed
+            except Exception:
+                pass
     if not os.path.exists(path):
         return {}
     with open(path, "r", encoding="utf-8") as f:

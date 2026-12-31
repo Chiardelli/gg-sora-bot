@@ -37,6 +37,7 @@ from ai import (
     generate_kpop_column,
     generate_mood_playlist,
     generate_song_deep_dive,
+    get_persona_source,
     is_enabled,
 )
 from comeback_calendar import format_calendar_view
@@ -50,7 +51,12 @@ from security import (
 from sources.itunes import find_album_artwork, find_artist_id
 from sources.sns_selcas import fetch_fresh_selcas
 from sources.youtube import find_channel_id
-from state import load_state as load_full_state
+from state import (
+    is_gist_sync_enabled,
+    load_gist_text,
+    load_state as load_full_state,
+    save_gist_text,
+)
 from telegram_notify import (
     album_session_keyboard,
     answer_callback_query,
@@ -98,6 +104,7 @@ BUZZ_RE = re.compile(r"^/(?:buzz|trending|emalta)(?:@\w+)?\s*$", re.IGNORECASE)
 DISCOVER_RE = re.compile(r"^/(?:descobrir|recommend)(?:@\w+)?\s*$", re.IGNORECASE)
 ASK_RE = re.compile(r"^/ask(?:@\w+)?\s+(.+)$", re.IGNORECASE)
 HELP_RE = re.compile(r"^/(?:help|start|commands|comandos|ajuda|menu)(?:@\w+)?\s*$", re.IGNORECASE)
+STATUS_RE = re.compile(r"^/(?:status|saude|saúde|diagnostico|diagnóstico)(?:@\w+)?\s*$", re.IGNORECASE)
 NEXT_TRACK_SHORTCUT_RE = re.compile(
     r"^(?:pr[oó]xima(?:\s+faixa|\s+m[uú]sica)?|next(?:\s+track)?|segue|continua)$",
     re.IGNORECASE,
@@ -119,7 +126,7 @@ HELP_TEXT = (
     "• 🌙 <b>Noite (20h):</b> novidades + coluna estilo <i>@kpoppersensato</i>, curiosidade ou Raio-X de faixa\n"
     "• 🎧 <b>Sexta (17h):</b> check-in de mood pra sua seleção musical da semana\n\n"
     "<b>O que você pode pedir a qualquer hora:</b>\n"
-    "• <code>/album Nome do Álbum - Grupo</code> — explorar faixa a faixa com capa, produção, instrumental e letra\n"
+    "• <code>/album Nome do Álbum - Grupo</code> — explorar faixa a faixa com capa, produção, instrumental, letra e coreografia\n"
     "• <code>/estante</code> — ver seus álbuns explorados e retomar de onde parou\n"
     "• <code>/faixa Música - Grupo</code> — Raio-X completo de uma música específica\n"
     "• <code>/selcas [grupo]</code> — selcas novas, traduções de Bubble e interações divertidas (foto direto aqui!)\n"
@@ -127,7 +134,7 @@ HELP_TEXT = (
     "• <code>/mood</code> — escolher entre 10 moods com botões pra montar sua playlist\n"
     "• <code>/playlist sua descrição</code> — descrever exatamente a vibe que você quer ouvir\n"
     "• <code>/coluna [tema]</code> · <code>/curiosidade [grupo]</code> · <code>/buzz</code> · <code>/descobrir</code>\n"
-    "• <code>/edicao</code> · <code>/fav Nome</code> · <code>/mute Nome</code> · <code>/listgroups</code>\n\n"
+    "• <code>/edicao</code> · <code>/status</code> · <code>/fav Nome</code> · <code>/mute Nome</code> · <code>/listgroups</code>\n\n"
     "💬 E pode conversar comigo normalmente aqui no chat — inclusive no meio de um <code>/album</code> "
     "(ex: <i>\"é um saxofone no refrão?\"</i> ou <i>\"próxima faixa\"</i>)! "
     "<i>(Mensagens livres são processadas via API do Google Gemini.)</i>"
@@ -163,6 +170,15 @@ def _get_updates(offset):
 
 
 def _load_bot_file():
+    if GROUPS_BOT_PATH.replace("\\", "/").lstrip("./") == "config/groups_bot.yaml" and is_gist_sync_enabled():
+        remote_yaml = load_gist_text("groups_bot.yaml")
+        if remote_yaml is not None:
+            try:
+                parsed = yaml.safe_load(remote_yaml) or {}
+                if isinstance(parsed, dict):
+                    return parsed
+            except Exception:
+                pass
     if not os.path.exists(GROUPS_BOT_PATH):
         return {}
     with open(GROUPS_BOT_PATH, "r", encoding="utf-8") as f:
@@ -171,8 +187,11 @@ def _load_bot_file():
 
 def _save_bot_file(data):
     os.makedirs(os.path.dirname(GROUPS_BOT_PATH) or ".", exist_ok=True)
+    dumped = yaml.safe_dump(data, allow_unicode=True, sort_keys=False)
     with open(GROUPS_BOT_PATH, "w", encoding="utf-8") as f:
-        yaml.safe_dump(data, f, allow_unicode=True, sort_keys=False)
+        f.write(dumped)
+    if GROUPS_BOT_PATH.replace("\\", "/").lstrip("./") == "config/groups_bot.yaml" and is_gist_sync_enabled():
+        save_gist_text("groups_bot.yaml", dumped)
 
 
 def _load_bot_groups():
@@ -626,6 +645,59 @@ def _shelf_command(state=None):
     return "\n".join(lines), shelf_keyboard(shelf)
 
 
+def _status_command(state=None):
+    """Painel real de transparência da Sora: mostra Gist/memória, fila da
+    próxima edição, calendário, favoritos, persona ativa e saúde das fontes."""
+    st = state if state is not None else load_full_state()
+    groups, muted, settings = load_all_config()
+    fav_names = _active_fav_names(groups)
+
+    gist_ok = is_gist_sync_enabled()
+    gist_line = (
+        "✅ <b>Gist privado conectado</b> (memória + favoritos sincronizados)"
+        if gist_ok
+        else "⚠️ <b>Só disco local</b> (configure STATE_GIST_ID + STATE_GIST_TOKEN)"
+    )
+
+    chat_turns = len(st.get("chat_history") or [])
+    taste_cnt = len(st.get("taste_profile") or [])
+    shelf_cnt = len(st.get("album_shelf") or [])
+    pending_cnt = len(st.get("pending_edition") or [])
+    last_slot = st.get("last_edition_slot") or "nenhuma ainda"
+    last_ed_date = st.get("last_editorial_date") or "nenhuma ainda"
+
+    cal_entries = st.get("comeback_calendar") or []
+    next_cb = ""
+    if cal_entries:
+        nxt = cal_entries[0]
+        next_cb = f" (próximo: <b>{esc(nxt.get('group') or '')}</b> em {esc(nxt.get('date') or '')})"
+
+    health = st.get("source_health") or {}
+    failing = [
+        f"{esc(k)} ({v.get('fail_count')}x)"
+        for k, v in health.items()
+        if isinstance(v, dict) and (v.get("fail_count") or 0) > 0
+    ]
+    health_line = "✅ Todas as fontes saudáveis" if not failing else "⚠️ Falhas recentes: " + ", ".join(failing[:4])
+
+    hours = settings.get("edition_hours") or [12, 20]
+    hours_str = "h / ".join(str(h) for h in hours) + "h BRT"
+    fav_str = ", ".join(esc(f) for f in fav_names[:8]) if fav_names else "(todos via Radar Geral)"
+    muted_str = ", ".join(esc(m) for m in (muted or [])[:8]) if muted else "(nenhum)"
+
+    return (
+        "🩺 <b>Status da Sora</b>\n\n"
+        f"💾 <b>Persistência:</b> {gist_line}\n"
+        f"🧠 <b>Memória ativa:</b> {chat_turns} turnos recentes · {taste_cnt} gostos salvos · {shelf_cnt} álbum(ns) na estante\n"
+        f"📡 <b>Fila da próxima edição ({hours_str}):</b> {pending_cnt} novidade(s) · última edição: <i>{esc(last_slot)}</i> · última pílula noturna: <i>{esc(last_ed_date)}</i>\n"
+        f"🗓️ <b>Calendário:</b> {len(cal_entries)} comeback(s)/debut(s) salvo(s){next_cb}\n"
+        f"💖 <b>Favoritos:</b> {fav_str}\n"
+        f"🔇 <b>Silenciados:</b> {muted_str}\n"
+        f"🎭 <b>Persona:</b> <code>{esc(get_persona_source())}</code>\n"
+        f"🔌 <b>Fontes:</b> {health_line}"
+    )
+
+
 def _calendar_command(state=None):
     st = state if state is not None else load_full_state()
     _, muted, _ = load_all_config()
@@ -765,7 +837,13 @@ def _ask(question, state=None, on_tool_call=None):
         return _playlist_command(cleaned_q, state=st)
     if pending_mode == "album_name":
         st.pop("pending_input", None)
-        return _album_command(cleaned_q, state=st, track_number=1)
+        cleaned_album = re.sub(
+            r"^(?:quero(?:\s+o)?|pode\s+ser(?:\s+o)?|vamos\s+(?:de|pro|para\s+o)|faz\s+(?:do|de))\s+",
+            "",
+            cleaned_q,
+            flags=re.IGNORECASE,
+        ).strip()
+        return _album_command(cleaned_album or cleaned_q, state=st, track_number=1)
 
     # atalho natural: se está no meio de um /album e digitou "próxima faixa", avança!
     album_sess = st.get("album_session")
@@ -813,6 +891,7 @@ def _normalize_result(result):
 
 COMMANDS = [
     (HELP_RE, lambda m, st: (HELP_TEXT, edition_action_keyboard())),
+    (STATUS_RE, lambda m, st: _status_command(st)),
     (LIST_GROUPS_RE, lambda m, st: _list_groups()),
     (LIST_MUTED_RE, lambda m, st: _list_muted()),
     (EDITION_NOW_RE, lambda m, st: _send_edition_now(st)),
@@ -873,6 +952,8 @@ def handle_callback_query(callback_data, state=None):
             return _normalize_result(_album_command(sess["album"], state=state, track_number=cur_num, focus="instrumental"))
         if action == "lyrics":
             return _normalize_result(_album_command(sess["album"], state=state, track_number=cur_num, focus="lyrics"))
+        if action == "choreo":
+            return _normalize_result(_album_command(sess["album"], state=state, track_number=cur_num, focus="choreo"))
 
     if data.startswith("shelf:resume:"):
         idx_str = data.split(":", 2)[2].strip()

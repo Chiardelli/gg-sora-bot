@@ -1651,8 +1651,13 @@ def test_webhook_server_gist_sync_and_503_failfast():
         assert not sent_msgs
 
         # chat correto -> typing + reply
-        assert webhook_server.handle_telegram_update({"message": {"chat": {"id": 12345}, "text": "/help"}}) is True
+        assert webhook_server.handle_telegram_update({"update_id": 7001, "message": {"chat": {"id": 12345}, "text": "/help"}}) is True
         assert actions[-1] == "typing" and sent_msgs[-1][0] == "Oi!"
+
+        # retry do Telegram com o mesmo update_id -> ignorado sem duplicar resposta!
+        prev_len = len(sent_msgs)
+        assert webhook_server.handle_telegram_update({"update_id": 7001, "message": {"chat": {"id": 12345}, "text": "/help"}}) is False
+        assert len(sent_msgs) == prev_len
 
         # callback_query -> answerCallbackQuery + typing + reply
         assert webhook_server.handle_telegram_update({
@@ -1763,7 +1768,31 @@ def test_webhook_server_gist_sync_and_503_failfast():
         assert buzz_out and "IVE" in buzz_out
         assert mock_gt.call_args.kwargs.get("use_search_grounding") in (None, False)
 
-    print("webhook server (HTTP + 401/200 + typing) + 503 fail-fast + Gist state sync + edition window + buzz OK")
+    # 8) /status + album:choreo + Gist text sync (groups_bot.yaml)
+    st_diag = {
+        "chat_history": [{"role": "user", "text": "oi"}],
+        "taste_profile": ["curtiu: synthpop"],
+        "album_shelf": [{"album": "IVE EMPATHY", "last_track": 2}],
+        "album_session": {"album": "IVE EMPATHY", "track_number": 2},
+        "comeback_calendar": [{"group": "IVE", "date": "2027-01-15"}],
+    }
+    status_txt, _ = telegram_commands._dispatch_command_with_markup("/status", state=st_diag)
+    assert "Status da Sora" in status_txt and "1 turnos recentes" in status_txt and "IVE" in status_txt
+
+    kb = telegram_notify.album_session_keyboard()
+    assert any(btn.get("callback_data") == "album:choreo" for row in kb["inline_keyboard"] for btn in row)
+    with patch.dict(os.environ, {"GEMINI_API_KEY": "fake"}), \
+         patch.object(telegram_commands, "generate_album_track_deep_dive", return_value="💃 <b>Coreografia ok</b>") as mock_ch:
+        r_ch, _ = telegram_commands.handle_callback_query("album:choreo", state=st_diag)
+        assert "Coreografia ok" in r_ch and mock_ch.call_args.kwargs["focus"] == "choreo"
+
+    gist_txt_sess = MagicMock()
+    gist_txt_sess.patch.return_value = MagicMock(status_code=200)
+    with patch.dict(os.environ, {"STATE_GIST_ID": "abc123", "STATE_GIST_TOKEN": "ghp_fake"}), \
+         patch.object(state_mod, "get_http_session", return_value=gist_txt_sess):
+        assert state_mod.save_gist_text("groups_bot.yaml", "groups: []\n") is True
+
+    print("webhook server + 503 fail-fast + Gist sync (seen + groups) + edition window + buzz + /status + choreo OK")
 
 
 def run_all():

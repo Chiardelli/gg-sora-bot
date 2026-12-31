@@ -415,6 +415,9 @@ def album_session_keyboard():
             ],
             [
                 {"text": "📖 Mais da letra", "callback_data": "album:lyrics"},
+                {"text": "💃 Coreografia & Conceito", "callback_data": "album:choreo"},
+            ],
+            [
                 {"text": "💿 Trocar de álbum", "callback_data": "album:change"},
             ],
         ]
