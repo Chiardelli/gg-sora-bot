@@ -359,6 +359,15 @@ def format_selca_caption(item):
     snippet = item.get("snippet") or ""
     kind = item.get("kind") or "selca"
 
+    pub_ts = float(item.get("published_ts") or 0.0)
+    t_date = parse_yymmdd_date(title)
+    if t_date is not None:
+        date_tag = f" ({t_date.strftime('%d/%m')})"
+    elif pub_ts > 0:
+        date_tag = f" ({datetime.fromtimestamp(pub_ts, tz=timezone(timedelta(hours=-3))).strftime('%d/%m')})"
+    else:
+        date_tag = ""
+
     if ai_is_enabled():
         prompt = (
             f'Escreva uma legenda curtinha e gostosa em português do Brasil (2 a 3 linhas no máximo) '
@@ -370,7 +379,7 @@ def format_selca_caption(item):
             "- Traduza o que a idol disse/fez de forma natural e charmosa (sem parecer log de sistema).\n"
             "- NÃO inclua nenhum link nem menção a 'clique aqui' ou 'veja no Instagram/Twitter'.\n"
             "- Use apenas HTML simples do Telegram (<b> e <i>, sem Markdown).\n"
-            f"- Comece com {'💬' if kind == 'bubble' else '📸'} <b>{html.escape(group, quote=False)}</b> — ..."
+            f"- Comece com {'💬' if kind == 'bubble' else '📸'} <b>{html.escape(group, quote=False)}</b>{date_tag} — ..."
         )
         text = generate_text(
             prompt,
@@ -387,7 +396,7 @@ def format_selca_caption(item):
                 return cleaned
 
     icon = "💬" if kind == "bubble" else "📸"
-    return f"{icon} <b>{html.escape(group, quote=False)}</b> — {html.escape(title, quote=False)}"
+    return f"{icon} <b>{html.escape(group, quote=False)}</b>{date_tag} — {html.escape(title, quote=False)}"
 
 
 def _parse_iso_ts(iso_str):

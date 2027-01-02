@@ -756,6 +756,18 @@ def _selcas_command(group_filter, state=None):
             "Tenta de novo mais tarde ou especifica outro grupo (ex: <code>/selcas IVE</code>)!"
         )
 
+    # registra na memória do chat as selcas enviadas (com data original) pra responder perguntas de acompanhamento!
+    mem_lines = []
+    for it in items:
+        ts_val = float(it.get("published_ts") or 0.0)
+        d_str = datetime.fromtimestamp(ts_val, tz=timezone(timedelta(hours=-3))).strftime("%d/%m/%Y") if ts_val else "recente"
+        mem_lines.append(f"[{d_str}] {it.get('group', '')}: {it.get('title', '')[:120]}")
+    _append_chat_turn(
+        st,
+        f"/selcas {clean_filter}".strip() if clean_filter else "/selcas",
+        "Enviei estas selcas/atualizações: " + " | ".join(mem_lines),
+    )
+
     has_telegram = bool(os.environ.get("TELEGRAM_BOT_TOKEN") and os.environ.get("TELEGRAM_CHAT_ID"))
     if has_telegram:
         for it in items:

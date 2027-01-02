@@ -173,6 +173,8 @@ def handle_telegram_update(update):
             _send_reply(reply, markup)
             save_state(state)
             return True
+        # comandos que enviam fotos direto (ex: /selcas) retornam None mas atualizam o histórico!
+        save_state(state)
     return False
 
 
