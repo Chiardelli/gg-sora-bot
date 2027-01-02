@@ -51,10 +51,10 @@ def main():
             for it in items[:2]:
                 print(f"       • [{it.group}] {it.title[:80]} -> {it.url}")
 
-    # 2) Selcas & Bubble ao vivo (Bluesky getAuthorFeed + Mastodon + Reddit)
-    _section("2. Selcas & Bubble ao vivo (Bluesky + Mastodon + Reddit)")
+    # 2) Selcas & Bubble ao vivo (Telegram t.me/s + Bluesky + Mastodon)
+    _section("2. Selcas & Bubble ao vivo (Telegram t.me/s + Bluesky + Mastodon)")
     selcas_found_any = 0
-    for grp in ("IVE", "TWICE", "aespa"):
+    for grp in ("IVE", "ILLIT", "TWICE"):
         t0 = time.perf_counter()
         posts = sns_selcas.fetch_fresh_selcas(group_filter=grp, max_items=3, mark_seen=False)
         ms = int((time.perf_counter() - t0) * 1000)

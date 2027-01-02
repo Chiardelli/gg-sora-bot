@@ -24,6 +24,7 @@ from config import build_muted_set, is_group_muted
 from gg_filter import should_reject_item
 from models import normalize_group_name, stable_item_id
 from security import fetch_bounded_bytes, is_safe_http_url, safe_error_summary
+from sources.reddit_auth import fetch_reddit_oauth_json, is_reddit_oauth_enabled
 
 HEADERS = {
     "User-Agent": "python:sora-kpop-bot:v3.0 (by /u/sora_gg_bot)"
@@ -238,17 +239,28 @@ def _extract_json_post_image(post):
 def _fetch_subreddit_selcas_json(group_name, subreddit, today_date=None):
     import json as _json
 
-    url = f"https://www.reddit.com/r/{subreddit}/new.json?limit=25&raw_json=1"
-    try:
-        raw = fetch_bounded_bytes(url, headers=HEADERS, timeout=TIMEOUT)
-    except Exception:
-        return None
-    if not raw:
-        return None
-    try:
-        data = _json.loads(raw.decode("utf-8"))
-    except Exception:
-        return None
+    data = None
+    # 1) Se Reddit OAuth estiver configurado, usa oauth.reddit.com (ZERO 403 no Cloud Run!)
+    if is_reddit_oauth_enabled():
+        data = fetch_reddit_oauth_json(
+            f"/r/{subreddit}/new.json",
+            params={"limit": 25, "raw_json": 1},
+            timeout=TIMEOUT,
+        )
+
+    # 2) Fallback sem OAuth
+    if data is None:
+        url = f"https://www.reddit.com/r/{subreddit}/new.json?limit=25&raw_json=1"
+        try:
+            raw = fetch_bounded_bytes(url, headers=HEADERS, timeout=TIMEOUT)
+        except Exception:
+            return None
+        if not raw:
+            return None
+        try:
+            data = _json.loads(raw.decode("utf-8"))
+        except Exception:
+            return None
 
     children = ((data.get("data") or {}).get("children") or []) if isinstance(data, dict) else []
     out = []
@@ -405,10 +417,36 @@ def _extract_bluesky_image(post):
     return ""
 
 
+_NEWS_SPAM_URL_RE = re.compile(
+    r"(?:https?://|www\.)|(?:soompi\.com|allkpop\.com|koreaboo\.com|wacoca\.com|pub-x\.com|youtube\.com|youtu\.be|tiktok\.com)",
+    re.IGNORECASE,
+)
+_NEWS_HEADLINE_RE = re.compile(
+    r"\b(?:watch:|performances?\s+from|donates?|announces?|article|read\s+more|full\s+video|streaming\s+chart)\b",
+    re.IGNORECASE,
+)
+
+
+def _actor_matches_group(handle, display_name, norm_grp):
+    """Confirma que a conta Bluesky é realmente do grupo pedido (ex: `ivepics.bsky.social`),
+    evitando falsos positivos de substring como `active` ou `live` pra `ive`."""
+    if not norm_grp:
+        return False
+    h_low = (handle or "").lower().split(".")[0]
+    if h_low == norm_grp or h_low.startswith(norm_grp):
+        return True
+    if f"{norm_grp}pics" in h_low or f"{norm_grp}updates" in h_low or f"{norm_grp}bot" in h_low:
+        return True
+    disp_pat = re.compile(rf"(?<![a-z0-9]){re.escape(norm_grp)}(?![a-z0-9])", re.IGNORECASE)
+    if disp_pat.search(display_name or ""):
+        return True
+    return False
+
+
 def _fetch_bluesky_selcas(group_name, today_date=None):
-    """Descobre dinamicamente contas de updates/fotos no Bluesky (`searchActors`)
-    e lê os posts mais recentes via `getAuthorFeed` (API pública oficial `200 OK`,
-    gratuita, sem chave e sem bloqueio em Cloud Run / GitHub Actions)."""
+    """Descobre dinamicamente contas de fotos/fansite/updates no Bluesky
+    (`{grupo}pics`, `{grupo} pics`, `{grupo} updates`) e lê os posts com foto
+    via `getAuthorFeed` (API pública oficial `200 OK`, sem chave e sem 403)."""
     import json as _json
     from urllib.parse import quote_plus
 
@@ -416,38 +454,41 @@ def _fetch_bluesky_selcas(group_name, today_date=None):
     if not norm_grp:
         return []
 
-    search_url = (
-        "https://public.api.bsky.app/xrpc/app.bsky.actor.searchActors"
-        f"?q={quote_plus(group_name + ' updates')}&limit=8"
-    )
-    try:
-        raw_actors = fetch_bounded_bytes(search_url, headers=HEADERS, timeout=TIMEOUT)
-    except Exception:
-        raw_actors = None
-    if not raw_actors:
-        return []
-
-    try:
-        actors_data = _json.loads(raw_actors.decode("utf-8"))
-    except Exception:
-        return []
-
     handles = []
-    for actor in (actors_data.get("actors") or []):
-        handle = (actor.get("handle") or "").strip()
-        disp = (actor.get("displayName") or "").strip()
-        if not handle:
-            continue
-        # exige que o handle ou displayName realmente seja do grupo pedido (evita contas aleatórias)
-        if norm_grp in normalize_group_name(handle) or norm_grp in normalize_group_name(disp):
-            handles.append(handle)
-        if len(handles) >= 3:
+    seen_handles = set()
+    for q in (f"{norm_grp}pics", f"{group_name} pics", f"{group_name} updates"):
+        if len(handles) >= 4:
             break
+        search_url = (
+            "https://public.api.bsky.app/xrpc/app.bsky.actor.searchActors"
+            f"?q={quote_plus(q)}&limit=8"
+        )
+        try:
+            raw_actors = fetch_bounded_bytes(search_url, headers=HEADERS, timeout=TIMEOUT)
+        except Exception:
+            raw_actors = None
+        if not raw_actors:
+            continue
+        try:
+            actors_data = _json.loads(raw_actors.decode("utf-8"))
+        except Exception:
+            continue
+        for actor in (actors_data.get("actors") or []):
+            handle = (actor.get("handle") or "").strip()
+            disp = (actor.get("displayName") or "").strip()
+            if not handle or handle in seen_handles or handle == "handle.invalid":
+                continue
+            if _actor_matches_group(handle, disp, norm_grp):
+                seen_handles.add(handle)
+                handles.append(handle)
+            if len(handles) >= 4:
+                break
 
     out = []
     seen_uris = set()
     ref_today = today_date if today_date is not None else datetime.now(timezone(timedelta(hours=-3))).date()
     now_ts = time.time()
+    max_age_days = max(MAX_SELCA_AGE_DAYS, 10)
 
     for handle in handles:
         feed_url = (
@@ -474,20 +515,20 @@ def _fetch_bluesky_selcas(group_name, today_date=None):
                 continue
             record = post.get("record") if isinstance(post.get("record"), dict) else {}
             text = (record.get("text") or "").strip()
-            if not text or _REJECT_POST_RE.search(text):
+            if _REJECT_POST_RE.search(text) or _NEWS_SPAM_URL_RE.search(text) or _NEWS_HEADLINE_RE.search(text):
                 continue
 
             pub_ts = _parse_iso_ts(record.get("createdAt"))
-            if pub_ts and (now_ts - pub_ts) > MAX_SELCA_AGE_DAYS * 86400:
+            if pub_ts and (now_ts - pub_ts) > max_age_days * 86400:
                 continue
 
             title_date = parse_yymmdd_date(text)
             if title_date is not None:
                 delta = (ref_today - title_date).days
-                if delta > MAX_SELCA_AGE_DAYS or delta < -1:
+                if delta > max_age_days or delta < -1:
                     continue
 
-            if should_reject_item("", text, ""):
+            if text and should_reject_item("", text, ""):
                 continue
 
             image_url = _extract_bluesky_image(post)
@@ -496,12 +537,13 @@ def _fetch_bluesky_selcas(group_name, today_date=None):
                 continue
 
             seen_uris.add(uri)
+            clean_title = text[:160] if text else f"{group_name} — foto recente"
             out.append(
                 {
                     "id": stable_item_id("selca_bsky", uri),
                     "group": group_name,
                     "subreddit": f"bsky:{handle}",
-                    "title": text[:160],
+                    "title": clean_title,
                     "snippet": text[:320],
                     "image_url": image_url,
                     "kind": "bubble" if is_bubble else "selca",
@@ -516,15 +558,16 @@ def _fetch_bluesky_selcas(group_name, today_date=None):
 
 
 def _fetch_mastodon_selcas(group_name, today_date=None):
-    """Fallback público aberto (`mastodon.social` tag timeline com mídia, `200 OK`,
-    zero auth) — encontra fotos/selcas recentes por hashtag de qualquer girl group."""
+    """Fallback público aberto (`mastodon.social` tag timeline com mídia) —
+    rejeita estritamente bots de notícias com links externos (`soompi`, `wacoca`,
+    `pub-x`, etc.), mantendo apenas fotos genuínas de idols/fansites."""
     import json as _json
 
     tag = re.sub(r"[^A-Za-z0-9]", "", group_name or "").lower()
     if not tag:
         return []
 
-    url = f"https://mastodon.social/api/v1/timelines/tag/{tag}?only_media=true&limit=15"
+    url = f"https://mastodon.social/api/v1/timelines/tag/{tag}?only_media=true&limit=20"
     try:
         raw = fetch_bounded_bytes(url, headers=HEADERS, timeout=TIMEOUT)
     except Exception:
@@ -547,7 +590,8 @@ def _fetch_mastodon_selcas(group_name, today_date=None):
             continue
         post_id = str(post.get("id") or "")
         text = _clean_text(post.get("content") or "")
-        if not text or _REJECT_POST_RE.search(text):
+        # bloqueia bots de notícias/agregadores com links externos ou manchetes de artigo
+        if not text or _REJECT_POST_RE.search(text) or _NEWS_SPAM_URL_RE.search(text) or _NEWS_HEADLINE_RE.search(text):
             continue
 
         pub_ts = _parse_iso_ts(post.get("created_at"))
@@ -591,6 +635,95 @@ def _fetch_mastodon_selcas(group_name, today_date=None):
     return out
 
 
+_TG_POST_ID_RE = re.compile(r'data-post="([^"]+)"')
+_TG_PHOTO_RE = re.compile(r"tgme_widget_message_photo_wrap[^>]+background-image:url\('([^']+)'\)")
+_TG_TIME_RE = re.compile(r'datetime="([^"]+)"')
+_TG_TEXT_RE = re.compile(r'<div class="tgme_widget_message_text[^"]*"[^>]*>(.*?)</div>', re.DOTALL)
+
+
+def _fetch_telegram_channel_selcas(group_name, channel_hint=None, today_date=None):
+    """Puxa selcas, fotos de fansite, Instagram e traduções de Bubble/Weverse
+    diretamente de canais públicos do Telegram (`https://t.me/s/{canal}`) —
+    100% gratuito, zero API key, zero 403 em nuvem e fotos em alta resolução."""
+    norm_grp = normalize_group_name(group_name or "")
+    if not norm_grp and not channel_hint:
+        return []
+
+    candidates = []
+    if channel_hint:
+        candidates.append(re.sub(r"^@", "", str(channel_hint).strip()))
+    if norm_grp:
+        for suffix in ("updates", "daily", "archive", "pics", "news"):
+            handle = f"{norm_grp}{suffix}"
+            if handle not in candidates:
+                candidates.append(handle)
+
+    ref_today = today_date if today_date is not None else datetime.now(timezone(timedelta(hours=-3))).date()
+    now_ts = time.time()
+    max_age_days = max(MAX_SELCA_AGE_DAYS, 7)
+
+    out = []
+    for handle in candidates:
+        url = f"https://t.me/s/{handle}"
+        try:
+            raw = fetch_bounded_bytes(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=TIMEOUT)
+        except Exception:
+            raw = None
+        if not raw:
+            continue
+        page = raw.decode("utf-8", errors="ignore")
+        blocks = page.split("tgme_widget_message_wrap")
+        if len(blocks) <= 1:
+            continue
+
+        # mais recentes ficam no final da página do t.me/s/
+        for blk in reversed(blocks[1:]):
+            m_img = _TG_PHOTO_RE.search(blk)
+            m_txt = _TG_TEXT_RE.search(blk)
+            text = _clean_text(m_txt.group(1)) if m_txt else ""
+            image_url = html.unescape(m_img.group(1)).strip() if m_img else ""
+
+            if image_url and not is_safe_http_url(image_url):
+                image_url = ""
+            is_bubble = bool(_BUBBLE_OR_FUN_RE.search(text))
+            if not image_url and not is_bubble:
+                continue
+
+            if text and (_REJECT_POST_RE.search(text) or should_reject_item("", text, "")):
+                continue
+
+            m_dt = _TG_TIME_RE.search(blk)
+            pub_ts = _parse_iso_ts(m_dt.group(1)) if m_dt else 0.0
+            if pub_ts and (now_ts - pub_ts) > max_age_days * 86400:
+                continue
+
+            title_date = parse_yymmdd_date(text)
+            if title_date is not None:
+                delta = (ref_today - title_date).days
+                if delta > max_age_days or delta < -1:
+                    continue
+
+            m_id = _TG_POST_ID_RE.search(blk)
+            post_id = m_id.group(1) if m_id else (image_url or text[:60])
+            out.append(
+                {
+                    "id": stable_item_id("selca_tg", post_id),
+                    "group": group_name,
+                    "subreddit": f"t.me/{handle}",
+                    "title": text[:160] if text else f"{group_name} — foto nova",
+                    "snippet": text[:320],
+                    "image_url": image_url,
+                    "kind": "bubble" if is_bubble else "selca",
+                    "published_ts": pub_ts or now_ts,
+                }
+            )
+            if len(out) >= 4:
+                break
+        if out:
+            break
+    return out
+
+
 def fetch_fresh_selcas(
     state=None,
     favorite_groups=None,
@@ -612,10 +745,27 @@ def fetch_fresh_selcas(
     raw_posts = []
 
     social_groups = [group_filter.strip()] if group_filter else [grp for grp, _ in targets[:3]]
+    tg_hints = {
+        normalize_group_name(g.get("name") or ""): g.get("telegram_channel")
+        for g in (favorite_groups or [])
+        if g.get("name") and g.get("telegram_channel")
+    }
 
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    with ThreadPoolExecutor(max_workers=8) as pool:
         futures = (
-            [("bsky:" + grp, pool.submit(_fetch_bluesky_selcas, grp, today_date)) for grp in social_groups]
+            [
+                (
+                    "t.me:" + grp,
+                    pool.submit(
+                        _fetch_telegram_channel_selcas,
+                        grp,
+                        tg_hints.get(normalize_group_name(grp)),
+                        today_date,
+                    ),
+                )
+                for grp in social_groups
+            ]
+            + [("bsky:" + grp, pool.submit(_fetch_bluesky_selcas, grp, today_date)) for grp in social_groups]
             + [("masto:" + grp, pool.submit(_fetch_mastodon_selcas, grp, today_date)) for grp in social_groups]
             + [("r/" + sub, pool.submit(_fetch_subreddit_selcas, grp, sub, today_date)) for grp, sub in targets[:3]]
         )
@@ -625,8 +775,16 @@ def fetch_fresh_selcas(
             except Exception as exc:
                 print(f"[sns_selcas] erro ao consultar {label}: {safe_error_summary(exc)}")
 
-    # prioriza itens com foto e mais recentes
-    raw_posts.sort(key=lambda p: (0 if p.get("image_url") else 1, -p.get("published_ts", 0)))
+    # prioriza itens com foto, dando preferência a canais públicos do Telegram e Reddit (OAuth)
+    def _source_rank(post):
+        sub = str(post.get("subreddit") or "")
+        if sub.startswith("t.me/"):
+            return 0
+        if sub.startswith(("bsky:", "mastodon:")):
+            return 2
+        return 1
+
+    raw_posts.sort(key=lambda p: (0 if p.get("image_url") else 1, _source_rank(p), -p.get("published_ts", 0)))
 
     selected = []
     now = time.time()

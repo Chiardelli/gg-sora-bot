@@ -1859,11 +1859,38 @@ def test_adversarial_production_regressions():
             }},
         ]
     }).encode("utf-8")
-    with patch.object(sns_selcas, "fetch_bounded_bytes", side_effect=[fake_actors, fake_bsky_feed]):
+    with patch.object(
+        sns_selcas,
+        "fetch_bounded_bytes",
+        side_effect=lambda u, **kw: fake_actors if "searchActors" in u else fake_bsky_feed,
+    ):
         bsky_items = sns_selcas._fetch_bluesky_selcas("IVE", today_date=_date(2027, 1, 2))
         assert len(bsky_items) == 1
         assert "cdn.bsky.app" in bsky_items[0]["image_url"]
         assert bsky_items[0]["kind"] == "bubble"
+
+    # 4b) Canal público do Telegram (`t.me/s/{canal}`) extrai fotos diretas e barra boy groups/throwbacks
+    fake_tg_html = f"""
+    <div class="tgme_widget_message_wrap">
+      <div class="tgme_widget_message" data-post="iveupdates/999">
+        <a class="tgme_widget_message_photo_wrap" style="background-image:url('https://cdn4.cdn-telegram.org/file/ive_ok.jpg')"></a>
+        <div class="tgme_widget_message_text">270102 IVE Wonyoung fansite preview</div>
+        <time datetime="{now_iso}"></time>
+      </div>
+    </div>
+    <div class="tgme_widget_message_wrap">
+      <div class="tgme_widget_message" data-post="iveupdates/998">
+        <a class="tgme_widget_message_photo_wrap" style="background-image:url('https://cdn4.cdn-telegram.org/file/old.jpg')"></a>
+        <div class="tgme_widget_message_text">220501 IVE throwback</div>
+        <time datetime="{now_iso}"></time>
+      </div>
+    </div>
+    """.encode("utf-8")
+    with patch.object(sns_selcas, "fetch_bounded_bytes", return_value=fake_tg_html):
+        tg_items = sns_selcas._fetch_telegram_channel_selcas("IVE", today_date=_date(2027, 1, 2))
+        assert len(tg_items) == 1
+        assert tg_items[0]["image_url"] == "https://cdn4.cdn-telegram.org/file/ive_ok.jpg"
+        assert tg_items[0]["subreddit"] == "t.me/iveupdates"
 
     # 5) YouTube Stages RSS: aceita stage de IVE, rejeita BTS e Teaser, e /stages formata links
     pub_rfc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
