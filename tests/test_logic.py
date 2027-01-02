@@ -1795,8 +1795,272 @@ def test_webhook_server_gist_sync_and_503_failfast():
     print("webhook server + 503 fail-fast + Gist sync (seen + groups) + edition window + buzz + /status + choreo OK")
 
 
+def test_adversarial_production_regressions():
+    """Bateria adversarial focada nos bugs reais encontrados em produção:
+    1. `/mood <descrição>` nunca pode ficar mudo (deve montar playlist direto);
+    2. Comandos `/desconhecidos` nunca podem ficar mudos no chat livre;
+    3. Kaomojis com `<` (ex: `(^_<)〜☆`, `(>_<)`, `<3`) e `R&B` nunca podem truncar/corromper no HTML sanitizer;
+    4. Bluesky `/selcas` extrai fotos `fullsize`, rejeita throwbacks YYMMDD e boy groups;
+    5. YouTube Stages RSS extrai stages de GGs (IVE, TWICE), rejeita BTS/Stray Kids e teasers, e `/stages` responde links."""
+    from datetime import date as _date
+    import json as _json
+    from sources import sns_selcas, youtube_stages
+
+    # 1) /mood com texto descritivo vai direto pra _playlist_command!
+    with patch.dict(os.environ, {"GEMINI_API_KEY": "fake"}), \
+         patch.object(telegram_commands, "generate_mood_playlist", return_value=("🎧 <b>Cherish vibes</b>", ["ILLIT — Cherish"])) as mock_pl:
+        r_mood, m_mood = telegram_commands._dispatch_command_with_markup(
+            "/mood no sentido de cherish, kiss and tell e etc",
+            state={},
+            allow_free_chat=True,
+        )
+        assert r_mood and "Cherish vibes" in r_mood
+        assert "cherish, kiss and tell" in mock_pl.call_args.args[0].lower()
+
+    # 2) Comando /inexistente nunca mais fica mudo no chat livre
+    r_unk, m_unk = telegram_commands._dispatch_command_with_markup(
+        "/comandoxpto",
+        state={},
+        allow_free_chat=True,
+    )
+    assert r_unk and "/help" in r_unk and m_unk is not None
+
+    # 3) Kaomojis com `<`, `<3`, `R&B`, negrito e defesa XSS no sanitizer HTML
+    raw_msg = "Olá! Curti muito esse R&B (^_<)〜☆ (>_<) <3 <b>IVE</b> <script>alert(1)</script>"
+    clean_html = security.sanitize_telegram_html_strict(raw_msg, allowed_urls=set())
+    assert "(^_&lt;)〜☆" in clean_html
+    assert "(&gt;_&lt;)" in clean_html or "(>_&lt;)" in clean_html
+    assert "&lt;3" in clean_html
+    assert "R&amp;B" in clean_html and "R&B;" not in clean_html
+    assert "<b>IVE</b>" in clean_html
+    assert "<script>" not in clean_html
+
+    # 4) Bluesky /selcas (searchActors + getAuthorFeed): foto direta + barra throwback YYMMDD + barra boy group
+    now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    fake_actors = _json.dumps({
+        "actors": [{"handle": "iveupdates.bsky.social", "displayName": "IVE Updates"}]
+    }).encode("utf-8")
+    fake_bsky_feed = _json.dumps({
+        "feed": [
+            {"post": {
+                "uri": "at://did:plc:1/app.bsky.feed.post/ok1",
+                "record": {"text": "270102 IVE Wonyoung Bubble update!", "createdAt": now_iso},
+                "embed": {"images": [{"fullsize": "https://cdn.bsky.app/img/feed_fullsize/plain/did:plc:1/ok1@jpeg"}]},
+            }},
+            {"post": {
+                "uri": "at://did:plc:1/app.bsky.feed.post/old1",
+                "record": {"text": "220501 IVE throwback selca", "createdAt": now_iso},
+                "embed": {"images": [{"fullsize": "https://cdn.bsky.app/img/feed_fullsize/plain/did:plc:1/old1@jpeg"}]},
+            }},
+            {"post": {
+                "uri": "at://did:plc:1/app.bsky.feed.post/bg1",
+                "record": {"text": "270102 Stray Kids Hyunjin selca", "createdAt": now_iso},
+                "embed": {"images": [{"fullsize": "https://cdn.bsky.app/img/feed_fullsize/plain/did:plc:1/bg1@jpeg"}]},
+            }},
+        ]
+    }).encode("utf-8")
+    with patch.object(sns_selcas, "fetch_bounded_bytes", side_effect=[fake_actors, fake_bsky_feed]):
+        bsky_items = sns_selcas._fetch_bluesky_selcas("IVE", today_date=_date(2027, 1, 2))
+        assert len(bsky_items) == 1
+        assert "cdn.bsky.app" in bsky_items[0]["image_url"]
+        assert bsky_items[0]["kind"] == "bubble"
+
+    # 5) YouTube Stages RSS: aceita stage de IVE, rejeita BTS e Teaser, e /stages formata links
+    pub_rfc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    fake_yt_rss = f"""<?xml version="1.0" encoding="UTF-8"?>
+    <feed xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns="http://www.w3.org/2005/Atom">
+      <entry>
+        <yt:videoId>vid_ive_1</yt:videoId>
+        <title>[2026 MBC Gayo] IVE - REBEL HEART (Live Stage)</title>
+        <link rel="alternate" href="https://www.youtube.com/watch?v=vid_ive_1"/>
+        <published>{pub_rfc}</published>
+      </entry>
+      <entry>
+        <yt:videoId>vid_bts_1</yt:videoId>
+        <title>[2026 MBC Gayo] BTS - Dynamite (Live Stage)</title>
+        <link rel="alternate" href="https://www.youtube.com/watch?v=vid_bts_1"/>
+        <published>{pub_rfc}</published>
+      </entry>
+      <entry>
+        <yt:videoId>vid_teaser_1</yt:videoId>
+        <title>IVE - Official Teaser</title>
+        <link rel="alternate" href="https://www.youtube.com/watch?v=vid_teaser_1"/>
+        <published>{pub_rfc}</published>
+      </entry>
+    </feed>""".encode("utf-8")
+
+    with patch.object(youtube_stages, "fetch_bounded_bytes", return_value=fake_yt_rss):
+        st_items = youtube_stages._fetch_channel_stages(
+            {"name": "MBCkpop", "channel_id": "UCe52oeb7Xv_KaJsEzcKXJJg"},
+            favorite_names=[],
+            muted_set=set(),
+            max_age_days=7,
+        )
+        assert len(st_items) == 1
+        assert st_items[0].group == "IVE" and "vid_ive_1" in st_items[0].url
+
+    with patch.object(telegram_commands, "fetch_recent_gg_stages", return_value=st_items):
+        r_st, m_st = telegram_commands._dispatch_command_with_markup("/stages IVE", state={})
+        assert "IVE" in r_st and "vid_ive_1" in r_st and "MBCkpop" in r_st
+
+    print("adversarial production regressions (/mood args, unknown /cmd, kaomoji HTML, Bluesky selcas, YT stages) OK")
+
+
+def test_all_sora_skills_matrix(tmp_path):
+    """Matriz completa testando TODAS as skills, comandos, aliases (@botname),
+    callbacks inline, memória/pending_input, rate limit e batching longo da Sora."""
+    import config as config_mod
+    orig_bot = telegram_commands.GROUPS_BOT_PATH
+    orig_cur = telegram_commands.CURATED_GROUPS_PATH
+    bot_yaml = os.path.join(tmp_path, "skills_groups_bot.yaml")
+    cur_yaml = os.path.join(tmp_path, "skills_groups.yaml")
+    with open(cur_yaml, "w", encoding="utf-8") as f:
+        f.write("settings:\n  radar_enabled: true\ngroups: []\nmuted_groups: []\n")
+
+    telegram_commands.GROUPS_BOT_PATH = bot_yaml
+    telegram_commands.CURATED_GROUPS_PATH = cur_yaml
+    try:
+        st = {
+            "comeback_calendar": [{"group": "IVE", "date": "2027-02-10", "title": "New Mini"}],
+            "chat_history": [{"role": "model", "text": "🎧 Synthwave Noturno"}],
+        }
+
+        # 1) Todos os aliases de ajuda (incluindo @sora_bot)
+        for cmd in ("/help", "/start", "/commands", "/comandos", "/ajuda", "/menu", "/help@sora_bot"):
+            r, m = telegram_commands._dispatch_command_with_markup(cmd, state=st, allow_free_chat=True)
+            assert r and "Sora" in r and m is not None, f"Falhou em {cmd}"
+
+        # 2) /status e aliases
+        for cmd in ("/status", "/saude", "/diagnostico"):
+            r, _ = telegram_commands._dispatch_command_with_markup(cmd, state=st, allow_free_chat=True)
+            assert r and "Status da Sora" in r, f"Falhou em {cmd}"
+
+        # 3) /mood sem args (botões) e /mood com args (playlist direta)
+        r_m0, m_m0 = telegram_commands._dispatch_command_with_markup("/mood", state=st, allow_free_chat=True)
+        assert r_m0 and m_m0 and len(m_m0["inline_keyboard"]) >= 5
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "fake"}), \
+             patch.object(telegram_commands, "generate_mood_playlist", return_value=("🎧 <b>Vibe</b>", ["ILLIT — Cherish"])):
+            r_m1, m_m1 = telegram_commands._dispatch_command_with_markup("/mood vibe dream pop", state=st, allow_free_chat=True)
+            assert r_m1 and "Vibe" in r_m1 and "ILLIT — Cherish" in st.get("recent_recommended_tracks", [])
+
+            # 4) /playlist sem args -> pending_input -> próxima mensagem vira playlist!
+            r_p0, _ = telegram_commands._dispatch_command_with_markup("/playlist", state=st, allow_free_chat=True)
+            assert st.get("pending_input") == "playlist_description"
+            r_p1, _ = telegram_commands._dispatch_command_with_markup("synthpop 80s noturno", state=st, allow_free_chat=True)
+            assert r_p1 and "Vibe" in r_p1 and "pending_input" not in st
+
+        # 5) /album sem args -> pending_input -> "quero IVE EMPATHY" -> limpa prefixo -> Faixa 1 -> "próxima faixa" -> Faixa 2
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "fake"}), \
+             patch.object(telegram_commands, "generate_album_track_deep_dive", return_value="💿 <b>Raio-X</b>") as mock_alb:
+            telegram_commands._dispatch_command_with_markup("/album", state=st, allow_free_chat=True)
+            assert st.get("pending_input") == "album_name"
+            r_a1, m_a1 = telegram_commands._dispatch_command_with_markup("quero IVE EMPATHY", state=st, allow_free_chat=True)
+            assert r_a1 and mock_alb.call_args.args[0] == "IVE EMPATHY" and mock_alb.call_args.kwargs["track_number"] == 1
+            # atalho natural "próxima faixa"
+            r_a2, _ = telegram_commands._dispatch_command_with_markup("próxima faixa", state=st, allow_free_chat=True)
+            assert r_a2 and mock_alb.call_args.kwargs["track_number"] == 2
+
+            # 6) /estante + shelf:resume:0 + shelf:resume:99 (out-of-bounds não quebra!)
+            r_sh, m_sh = telegram_commands._dispatch_command_with_markup("/estante", state=st, allow_free_chat=True)
+            assert "IVE EMPATHY" in r_sh and m_sh is not None
+            telegram_commands.handle_callback_query("shelf:resume:0", state=st)
+            assert mock_alb.call_args.kwargs["track_number"] == 3
+            r_oob, _ = telegram_commands.handle_callback_query("shelf:resume:99", state=st)
+            assert r_oob and "Estante" in r_oob
+
+            # 7) Todos os botões album:* (next, instrumental, lyrics, choreo, change)
+            for cb_act, expected_focus in [("instrumental", "instrumental"), ("lyrics", "lyrics"), ("choreo", "choreo")]:
+                r_cb, _ = telegram_commands.handle_callback_query(f"album:{cb_act}", state=st)
+                assert r_cb and mock_alb.call_args.kwargs["focus"] == expected_focus
+            r_chg, _ = telegram_commands.handle_callback_query("album:change", state=st)
+            assert r_chg and st.get("pending_input") == "album_name"
+            st.pop("pending_input", None)
+
+        # 8) /faixa + roteamento natural de faixa/álbum
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "fake"}), \
+             patch.object(telegram_commands, "generate_song_deep_dive", return_value="💿 <b>Miniskirt</b>") as mock_sg:
+            r_f1, _ = telegram_commands._dispatch_command_with_markup("/faixa Miniskirt - AOA", state=st, allow_free_chat=True)
+            assert "Miniskirt" in r_f1
+            r_f2, _ = telegram_commands._dispatch_command_with_markup("raio x da música Psycho do Red Velvet", state=st, allow_free_chat=True)
+            assert mock_sg.call_count == 2
+
+        # 9) /coluna, /curiosidade, /buzz, /descobrir, /calendario, /edicao
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "fake"}), \
+             patch.object(telegram_commands, "generate_kpop_column", return_value="🎙️ <b>Coluna</b>"), \
+             patch.object(telegram_commands, "generate_idol_curiosity", return_value="✨ <b>Curiosidade</b>"), \
+             patch.object(telegram_commands, "generate_gg_twitter_buzz", return_value="🔥 <b>Em alta</b>"), \
+             patch.object(telegram_commands, "generate_group_discovery", return_value="💎 <b>Descoberta</b>"):
+            for cmd, expected in [
+                ("/coluna synthpop", "Coluna"),
+                ("/curiosidade Red Velvet", "Curiosidade"),
+                ("/buzz", "Em alta"),
+                ("/trending", "Em alta"),
+                ("/descobrir", "Descoberta"),
+                ("/calendario", "Agenda de Comebacks"),
+                ("/edicao", "novidades acumuladas"),
+            ]:
+                # zera rate limit pra testar todos os comandos em sequência
+                st["chat_rate_limit"] = []
+                r_c, _ = telegram_commands._dispatch_command_with_markup(cmd, state=st, allow_free_chat=True)
+                assert r_c and expected.lower() in r_c.lower(), f"Falhou em {cmd}: {r_c}"
+
+        # 10) /selcas (vazio e com item) e /stages (vazio e com item)
+        with patch.object(telegram_commands, "fetch_fresh_selcas", return_value=[]):
+            r_s0, _ = telegram_commands._dispatch_command_with_markup("/selcas IVE", state=st)
+            assert "Não encontrei selcas" in r_s0
+        with patch.object(telegram_commands, "fetch_recent_gg_stages", return_value=[]):
+            r_st0, _ = telegram_commands._dispatch_command_with_markup("/stages IVE", state=st)
+            assert "Não encontrei performances" in r_st0
+
+        # 11) Gestão de grupos: /fav, /listgroups, /pausegroup, /resumegroup, /unfav, /mute, /muted, /unmute
+        with patch.object(telegram_commands, "find_channel_id", return_value="UC123"), \
+             patch.object(telegram_commands, "find_artist_id", return_value="456"), \
+             patch.object(telegram_commands, "load_all_config", side_effect=lambda: config_mod.load_all_config(cur_yaml, bot_yaml)), \
+             patch.object(telegram_commands, "load_config", side_effect=lambda: config_mod.load_config(cur_yaml, bot_yaml)), \
+             patch.object(telegram_commands, "load_muted_groups", side_effect=lambda: config_mod.load_muted_groups(cur_yaml, bot_yaml)):
+            assert "adicionado" in telegram_commands._dispatch_command("/fav IVE", state=st).lower()
+            assert "IVE" in telegram_commands._dispatch_command("/listgroups", state=st)
+            assert "pausado" in telegram_commands._dispatch_command("/pausegroup IVE", state=st).lower()
+            assert "reativado" in telegram_commands._dispatch_command("/resumegroup IVE", state=st).lower()
+            assert "removido" in telegram_commands._dispatch_command("/unfav IVE", state=st).lower()
+            assert "newjeans" in telegram_commands._dispatch_command("/mute NewJeans", state=st).lower()
+            assert "NewJeans" in telegram_commands._dispatch_command("/muted", state=st)
+            assert "newjeans" in telegram_commands._dispatch_command("/unmute NewJeans", state=st).lower()
+
+        # 12) Todos os callbacks action:*, feedback:*, mood:* e callback inválido
+        st["chat_rate_limit"] = []
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "fake"}), \
+             patch.object(telegram_commands, "generate_mood_playlist", return_value=("🎧 <b>Ok</b>", [])), \
+             patch.object(telegram_commands, "generate_kpop_column", return_value="🎙️ <b>Ok</b>"), \
+             patch.object(telegram_commands, "generate_idol_curiosity", return_value="✨ <b>Ok</b>"), \
+             patch.object(telegram_commands, "generate_gg_twitter_buzz", return_value="🔥 <b>Ok</b>"), \
+             patch.object(telegram_commands, "generate_group_discovery", return_value="💎 <b>Ok</b>"), \
+             patch.object(telegram_commands, "fetch_fresh_selcas", return_value=[]):
+            for cb in (
+                "mood:energia", "mood:melancolica", "mood:bsides", "mood:custom",
+                "feedback:like", "feedback:dislike",
+                "action:album", "action:selcas", "action:mood",
+                "action:coluna", "action:curiosidade", "action:buzz", "action:descobrir",
+            ):
+                st["chat_rate_limit"] = []
+                r_cb, _ = telegram_commands.handle_callback_query(cb, state=st)
+                assert r_cb is not None, f"Callback {cb} retornou None!"
+            assert telegram_commands.handle_callback_query("unknown:xyz", state=st) == (None, None)
+            assert telegram_commands.handle_callback_query("", state=st) == (None, None)
+
+        # 13) Batching de mensagem gigante sem quebra de linha (>4096 chars não perde texto!)
+        giant = "A" * 5000
+        batches = telegram_notify.build_message_batches([giant])
+        assert "".join(batches) == giant and all(len(b) <= telegram_notify.TELEGRAM_MESSAGE_LIMIT for b in batches)
+    finally:
+        telegram_commands.GROUPS_BOT_PATH = orig_bot
+        telegram_commands.CURATED_GROUPS_PATH = orig_cur
+
+    print("all sora skills matrix (20+ commands, 18 callbacks, natural routing, pending flows, long-line batching) OK")
+
+
 def run_all():
-    with tempfile.TemporaryDirectory() as tmp_path:
+    with tempfile.TemporaryDirectory() as tmp_path, patch.object(main_mod, "check_youtube_stages", return_value=[]):
         test_state_roundtrip(tmp_path)
         test_config_settings_and_muted_groups(tmp_path)
         test_telegram_html_escaping_and_400_fallback()
@@ -1823,6 +2087,8 @@ def run_all():
         test_mega_regression_battery(tmp_path)
         test_selcas_calendar_shelf_feedback_and_photo_upload()
         test_webhook_server_gist_sync_and_503_failfast()
+        test_adversarial_production_regressions()
+        test_all_sora_skills_matrix(tmp_path)
     print("\nTODOS OS TESTES PASSARAM")
 
 

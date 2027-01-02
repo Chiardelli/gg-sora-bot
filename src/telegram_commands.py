@@ -51,6 +51,7 @@ from security import (
 from sources.itunes import find_album_artwork, find_artist_id
 from sources.sns_selcas import fetch_fresh_selcas
 from sources.youtube import find_channel_id
+from sources.youtube_stages import fetch_recent_gg_stages
 from state import (
     is_gist_sync_enabled,
     load_gist_text,
@@ -91,12 +92,13 @@ PAUSE_GROUP_RE = re.compile(r"^/pausegroup(?:@\w+)?\s+(.+)$", re.IGNORECASE)
 RESUME_GROUP_RE = re.compile(r"^/resumegroup(?:@\w+)?\s+(.+)$", re.IGNORECASE)
 LIST_GROUPS_RE = re.compile(r"^/(?:listgroups|grupos)(?:@\w+)?\s*$", re.IGNORECASE)
 EDITION_NOW_RE = re.compile(r"^/(?:edicao|edição|agora)(?:@\w+)?\s*$", re.IGNORECASE)
-MOOD_RE = re.compile(r"^/mood(?:@\w+)?\s*$", re.IGNORECASE)
+MOOD_RE = re.compile(r"^/mood(?:@\w+)?(?:\s+(.+))?$", re.IGNORECASE)
 PLAYLIST_RE = re.compile(r"^/playlist(?:@\w+)?(?:\s+(.+))?$", re.IGNORECASE)
 ALBUM_RE = re.compile(r"^/album(?:@\w+)?(?:\s+(.+))?$", re.IGNORECASE)
 SHELF_RE = re.compile(r"^/(?:estante|albuns|álbuns)(?:@\w+)?\s*$", re.IGNORECASE)
 CALENDAR_RE = re.compile(r"^/(?:calendario|calendário|agenda|comebacks)(?:@\w+)?\s*$", re.IGNORECASE)
 SELCAS_RE = re.compile(r"^/(?:selcas|fotos|bubble)(?:@\w+)?(?:\s+(.+))?$", re.IGNORECASE)
+STAGES_RE = re.compile(r"^/(?:stages|performances|palcos)(?:@\w+)?(?:\s+(.+))?$", re.IGNORECASE)
 TRACK_RE = re.compile(r"^/(?:faixa|musica|música|raiox)(?:@\w+)?\s+(.+)$", re.IGNORECASE)
 COLUMN_RE = re.compile(r"^/(?:coluna|analise|análise)(?:@\w+)?(?:\s+(.+))?$", re.IGNORECASE)
 CURIOSITY_RE = re.compile(r"^/(?:curiosidade|fato)(?:@\w+)?(?:\s+(.+))?$", re.IGNORECASE)
@@ -130,6 +132,7 @@ HELP_TEXT = (
     "• <code>/estante</code> — ver seus álbuns explorados e retomar de onde parou\n"
     "• <code>/faixa Música - Grupo</code> — Raio-X completo de uma música específica\n"
     "• <code>/selcas [grupo]</code> — selcas novas, traduções de Bubble e interações divertidas (foto direto aqui!)\n"
+    "• <code>/stages [grupo]</code> — performances e stages recentes de girl groups no YouTube (Gayo, Music Bank, Inkigayo, Studio Choom...)\n"
     "• <code>/calendario</code> — agenda de próximos comebacks e debuts de girl groups\n"
     "• <code>/mood</code> — escolher entre 10 moods com botões pra montar sua playlist\n"
     "• <code>/playlist sua descrição</code> — descrever exatamente a vibe que você quer ouvir\n"
@@ -491,6 +494,8 @@ def _playlist_command(description, state=None):
         return "Pra montar playlists personalizadas preciso da variável <code>GEMINI_API_KEY</code> configurada."
 
     if not description or not description.strip():
+        if state is not None:
+            state["pending_input"] = "playlist_description"
         return _mood_prompt()
 
     st = state if state is not None else load_full_state()
@@ -704,6 +709,34 @@ def _calendar_command(state=None):
     return format_calendar_view(st, muted_groups=muted, live_fallback=True), edition_action_keyboard()
 
 
+def _stages_command(group_filter, state=None):
+    groups, muted, _ = load_all_config()
+    clean_filter = sanitize_group_name(group_filter) if group_filter else None
+    items = fetch_recent_gg_stages(
+        favorite_groups=groups,
+        muted_groups=muted,
+        group_filter=clean_filter,
+        max_items=8,
+        max_age_days=7,
+    )
+    if not items:
+        alvo = f" de <b>{esc(clean_filter)}</b>" if clean_filter else ""
+        return (
+            f"🎬 Não encontrei performances novas{alvo} nos últimos 7 dias nos canais de music shows. "
+            "Tenta sem filtro (<code>/stages</code>) ou outro grupo!"
+        )
+    header = (
+        f"🎬 <b>Performances & Stages recentes • {esc(clean_filter)}</b>\n"
+        if clean_filter
+        else "🎬 <b>Performances & Stages recentes de Girl Groups</b>\n"
+    )
+    lines = [header]
+    for it in items:
+        src = esc(it.source_name or "YouTube")
+        lines.append(f'• <b>{esc(it.group)}</b> — {esc(it.title)} (<a href="{esc(it.url)}">{src}</a>)')
+    return "\n".join(lines), edition_action_keyboard()
+
+
 def _selcas_command(group_filter, state=None):
     st = state if state is not None else load_full_state()
     groups, muted, _ = load_all_config()
@@ -895,12 +928,13 @@ COMMANDS = [
     (LIST_GROUPS_RE, lambda m, st: _list_groups()),
     (LIST_MUTED_RE, lambda m, st: _list_muted()),
     (EDITION_NOW_RE, lambda m, st: _send_edition_now(st)),
-    (MOOD_RE, lambda m, st: _mood_prompt()),
+    (MOOD_RE, lambda m, st: _playlist_command(m.group(1).strip(), st) if (m.group(1) and m.group(1).strip()) else _mood_prompt()),
     (PLAYLIST_RE, lambda m, st: _playlist_command(m.group(1) if m.group(1) else "", st)),
     (ALBUM_RE, lambda m, st: _album_command(m.group(1) if m.group(1) else "", st)),
     (SHELF_RE, lambda m, st: _shelf_command(st)),
     (CALENDAR_RE, lambda m, st: _calendar_command(st)),
     (SELCAS_RE, lambda m, st: _selcas_command(m.group(1) if m.group(1) else "", st)),
+    (STAGES_RE, lambda m, st: _stages_command(m.group(1) if m.group(1) else "", st)),
     (TRACK_RE, lambda m, st: _track_command(m.group(1).strip(), st)),
     (COLUMN_RE, lambda m, st: _column_command(m.group(1) if m.group(1) else "", st)),
     (CURIOSITY_RE, lambda m, st: _curiosity_command(m.group(1) if m.group(1) else "", st)),
@@ -936,6 +970,8 @@ def handle_callback_query(callback_data, state=None):
                 None,
             )
         if mood_key in MOOD_LABELS:
+            if state is not None:
+                state.pop("pending_input", None)
             return _normalize_result(_playlist_command(mood_key, state=state))
 
     if data.startswith("album:"):
@@ -1027,6 +1063,13 @@ def _dispatch_command_with_markup(text, state=None, allow_free_chat=False, on_to
             err_summary = safe_error_summary(exc)
             print(f"[telegram_commands] erro no chat livre: {err_summary}")
             return "Ops, deu um errinho aqui. Tenta mandar de novo já já!", None
+
+    if allow_free_chat and cleaned.startswith("/"):
+        return (
+            "Não reconheci esse comando — manda <code>/help</code> pra ver tudo que eu faço, "
+            "ou pode me escrever normal sem a barra!",
+            edition_action_keyboard(),
+        )
 
     return None, None
 

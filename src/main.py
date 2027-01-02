@@ -42,6 +42,7 @@ from sources.kpop_radar import check_kpop_radar
 from sources.melon import check_melon
 from sources.sns_selcas import fetch_fresh_selcas
 from sources.youtube import check_youtube
+from sources.youtube_stages import check_youtube_stages
 from state import load_state, save_state
 from telegram_commands import process_telegram_commands
 from telegram_notify import (
@@ -297,16 +298,17 @@ def send_pending_edition(state, period="noite", date_label="", slot_key=None, mu
         "release": 1,
         "comeback": 2,
         "debut": 3,
-        "buzz": 4,
-        "teaser": 5,
-        "chart": 6,
-        "news": 7,
-        "video": 8,
-        "short": 9,
+        "stage": 4,
+        "buzz": 5,
+        "teaser": 6,
+        "chart": 7,
+        "news": 8,
+        "video": 9,
+        "short": 10,
     }
-    items.sort(key=lambda it: (0 if it.is_favorite else 1, kind_order.get(it.kind, 9), -it.published_ts))
+    items.sort(key=lambda it: (0 if it.is_favorite else 1, kind_order.get(it.kind, 10), -it.published_ts))
 
-    max_items = 5 if period == "almoco" else 4
+    max_items = 8 if period == "almoco" else 7
     selected_items = items[:max_items]
 
     edition_html = compose_daily_edition(selected_items, period=period, date_label=date_label, max_items=max_items)
@@ -468,6 +470,20 @@ def main(now_dt=None):
         except Exception as exc:
             print(f"[main] erro no Radar de Girl Groups: {safe_error_summary(exc)}")
             _record_source_result(health, alerts, "kpop_radar:global", "Radar de Girl Groups", exc)
+
+    # 1b) Camada 1b: Stages & Performances no YouTube (KBS, SBS, MBC, Mnet, Studio Choom, it's Live)
+    if settings.get("radar_enabled", True):
+        try:
+            stage_items = check_youtube_stages(
+                state,
+                favorite_groups=groups,
+                muted_groups=muted_groups,
+            )
+            collected.extend(stage_items)
+            _record_source_result(health, alerts, "youtube_stages:global", "Stages no YouTube", None)
+        except Exception as exc:
+            print(f"[main] erro em Stages no YouTube: {safe_error_summary(exc)}")
+            _record_source_result(health, alerts, "youtube_stages:global", "Stages no YouTube", exc)
 
     # 2) Camada 2: Grupos Favoritos configurados (YouTube, iTunes, Google News, Melon)
     for group in groups:

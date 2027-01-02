@@ -85,11 +85,22 @@ def _split_long_message(text, limit):
     chunks = []
     current = ""
     for line in lines:
+        if len(line) > limit:
+            if current:
+                chunks.append(current)
+                current = ""
+            for i in range(0, len(line), limit):
+                part = line[i : i + limit]
+                if len(part) == limit:
+                    chunks.append(part)
+                else:
+                    current = part
+            continue
         candidate = line if not current else current + "\n" + line
         if len(candidate) > limit:
             if current:
                 chunks.append(current)
-            current = line[:limit]
+            current = line
         else:
             current = candidate
     if current:

@@ -301,10 +301,31 @@ class _TelegramHTMLSanitizer(HTMLParser):
         return "".join(self.out)
 
 
+_VALID_ALLOWED_TAG_RE = re.compile(
+    r"</?(?:b|i|code|strong|em)(?:\s*)>|<a\s+[^>]*>|</a>",
+    re.IGNORECASE,
+)
+
+
+def _escape_stray_angle_brackets(text):
+    """Escapa `<` que não pertencem a tags HTML permitidas (ex: kaomojis `(^_<)〜☆`,
+    `(>_<)`, `<3` ou comparações), impedindo o HTMLParser de truncar/engolir caracteres."""
+    parts = []
+    last = 0
+    for m in _VALID_ALLOWED_TAG_RE.finditer(text):
+        chunk = text[last : m.start()]
+        parts.append(chunk.replace("<", "&lt;"))
+        parts.append(m.group(0))
+        last = m.end()
+    parts.append(text[last:].replace("<", "&lt;"))
+    return "".join(parts)
+
+
 def sanitize_telegram_html_strict(text, allowed_urls=None):
     """Sanitiza texto pra HTML seguro do Telegram:
     - remove cercas ```html;
     - converte **negrito** acidental pra <b>;
+    - preserva kaomojis/símbolos com `<` (ex: `(^_<)〜☆`, `<3`) sem truncar;
     - aplica allowlist estrita de tags (`<b>`, `<i>`, `<code>`, `<a href>`);
     - se `allowed_urls` for fornecido (mesmo vazio `set()`), bloqueia qualquer
       `<a href>` que não esteja nessa lista branca (defesa contra prompt injection).
@@ -314,6 +335,7 @@ def sanitize_telegram_html_strict(text, allowed_urls=None):
     cleaned = re.sub(r"^```(?:html)?\s*", "", str(text).strip(), flags=re.IGNORECASE)
     cleaned = re.sub(r"\s*```$", "", cleaned).strip()
     cleaned = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", cleaned)
+    cleaned = _escape_stray_angle_brackets(cleaned)
 
     parser = _TelegramHTMLSanitizer(allowed_urls=allowed_urls)
     parser.feed(cleaned)
