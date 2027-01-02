@@ -751,6 +751,17 @@ def fetch_fresh_selcas(
         if g.get("name") and g.get("telegram_channel")
     }
 
+    explicit_subs = {
+        normalize_group_name(g.get("name") or "")
+        for g in (favorite_groups or [])
+        if g.get("name") and g.get("subreddit")
+    }
+    reddit_targets = (
+        targets[:3]
+        if is_reddit_oauth_enabled()
+        else [(grp, sub) for grp, sub in targets[:3] if normalize_group_name(grp) in explicit_subs]
+    )
+
     with ThreadPoolExecutor(max_workers=8) as pool:
         futures = (
             [
@@ -767,7 +778,7 @@ def fetch_fresh_selcas(
             ]
             + [("bsky:" + grp, pool.submit(_fetch_bluesky_selcas, grp, today_date)) for grp in social_groups]
             + [("masto:" + grp, pool.submit(_fetch_mastodon_selcas, grp, today_date)) for grp in social_groups]
-            + [("r/" + sub, pool.submit(_fetch_subreddit_selcas, grp, sub, today_date)) for grp, sub in targets[:3]]
+            + [("r/" + sub, pool.submit(_fetch_subreddit_selcas, grp, sub, today_date)) for grp, sub in reddit_targets]
         )
         for label, fut in futures:
             try:

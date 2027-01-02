@@ -28,7 +28,6 @@ import yaml
 from agent import run_sora_agent
 from ai import (
     MOOD_LABELS,
-    chat_with_sora,
     compose_daily_edition,
     generate_album_track_deep_dive,
     generate_gg_twitter_buzz,
